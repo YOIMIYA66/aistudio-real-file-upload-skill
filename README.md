@@ -98,6 +98,24 @@ python scripts/upload_real_files.py `
   --verify
 ```
 
+一次删除整个远端文件夹，先预览：
+
+```powershell
+python scripts/upload_real_files.py `
+  --repo-id SylvanL/MedRecord-GraphNorm-CN `
+  --delete-prefix data/ `
+  --dry-run
+```
+
+确认无误后再真正删除：
+
+```powershell
+python scripts/upload_real_files.py `
+  --repo-id SylvanL/MedRecord-GraphNorm-CN `
+  --delete-prefix data/ `
+  --confirm-delete
+```
+
 ## 验收标准
 
 脚本 `--verify` 会检查：

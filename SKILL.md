@@ -46,6 +46,20 @@ python scripts/upload_real_files.py `
   --verify
 ```
 
+Delete a whole folder prefix safely:
+
+```powershell
+python scripts/upload_real_files.py `
+  --repo-id SylvanL/MedRecord-GraphNorm-CN `
+  --delete-prefix data/ `
+  --dry-run
+
+python scripts/upload_real_files.py `
+  --repo-id SylvanL/MedRecord-GraphNorm-CN `
+  --delete-prefix data/ `
+  --confirm-delete
+```
+
 Publish or update dataset README:
 
 ```powershell
@@ -66,6 +80,8 @@ After upload, confirm all target files meet every condition:
 - decoded content is not a Git LFS pointer beginning with `version https://git-lfs.github.com/spec/v1`
 - `.gitattributes` has no LFS rules for uploaded training-data extensions
 - no mistaken backslash paths remain in the repo
+
+For deletion requests, always preview with `--dry-run` before `--confirm-delete`. Never delete a prefix unless the user explicitly names the target repo and prefix.
 
 ## Troubleshooting
 

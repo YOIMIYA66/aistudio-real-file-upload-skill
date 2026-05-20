@@ -68,6 +68,21 @@ def get_contents(repo_id: str, path: str, token: str) -> dict[str, Any] | None:
     return resp.json()
 
 
+def list_repo_files(repo_id: str, token: str, path: str = "") -> list[str]:
+    info = get_contents(repo_id, path, token)
+    if not info:
+        return []
+    items = info if isinstance(info, list) else [info]
+    result: list[str] = []
+    for item in items:
+        item_path = item.get("path") or item.get("name") or ""
+        if item.get("type") == "dir":
+            result.extend(list_repo_files(repo_id, token, item_path))
+        else:
+            result.append(normalize_repo_path(item_path))
+    return result
+
+
 def decode_inline_content(info: dict[str, Any] | None) -> str:
     if not info:
         return ""
@@ -174,13 +189,37 @@ def verify_lfs_rules(repo_id: str, token: str, extensions: set[str]) -> bool:
     return True
 
 
+def delete_prefix(repo_id: str, token: str, prefix: str, confirm: bool, dry_run: bool) -> None:
+    normalized = normalize_repo_path(prefix)
+    if not normalized:
+        die("--delete-prefix cannot be empty")
+    files = list_repo_files(repo_id, token, normalized)
+    if not files:
+        print(f"NO_MATCH\t{normalized}")
+        return
+    print(f"DELETE_PREFIX\t{normalized}\t{len(files)} file(s)")
+    for path in files:
+        print(f"  {path}")
+    if dry_run:
+        print("DRY_RUN\tNo files deleted.")
+        return
+    if not confirm:
+        die("Deletion requires --confirm-delete. Re-run with --dry-run first if unsure.")
+    for path in files:
+        delete_file(repo_id, path, token, f"delete folder prefix {normalized}: {path}")
+        print(f"DELETED\t{path}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Upload real files to AI Studio dataset Git repositories.")
     parser.add_argument("--repo-id", required=True, help="AI Studio dataset repo_id, for example Owner/repo_name")
-    group = parser.add_mutually_exclusive_group(required=True)
+    group = parser.add_mutually_exclusive_group(required=False)
     group.add_argument("--local-dir", help="Local directory to upload recursively")
     group.add_argument("--local-file", help="Single local file to upload")
     parser.add_argument("--path-in-repo", help="Target repo path for --local-file")
+    parser.add_argument("--delete-prefix", help="Delete all files under this repository prefix, for example data/")
+    parser.add_argument("--confirm-delete", action="store_true", help="Actually delete files matched by --delete-prefix")
+    parser.add_argument("--dry-run", action="store_true", help="Preview destructive actions without changing the repository")
     parser.add_argument("--remove-lfs-rules", action="store_true", help="Remove LFS rules for uploaded file extensions")
     parser.add_argument("--verify", action="store_true", help="Verify remote sizes, is_lfs and pointer content after upload")
     parser.add_argument("--delete-backslash-paths", action="store_true", help="Delete mistaken repo paths containing backslashes")
@@ -190,17 +229,24 @@ def main() -> None:
     token = token_from_env()
     extensions = {ext.strip().lower() for ext in args.extensions.split(",") if ext.strip()}
 
+    if args.delete_prefix:
+        delete_prefix(args.repo_id, token, args.delete_prefix, args.confirm_delete, args.dry_run)
+        if not args.local_dir and not args.local_file:
+            return
+
     if args.local_dir:
         root = Path(args.local_dir).resolve()
         if not root.is_dir():
             die(f"Directory not found: {root}")
         files = iter_files(root)
-    else:
+    elif args.local_file:
         local = Path(args.local_file).resolve()
         if not local.is_file():
             die(f"File not found: {local}")
         target = normalize_repo_path(args.path_in_repo or local.name)
         files = [(local, target)]
+    else:
+        die("Provide --local-dir, --local-file, or --delete-prefix.")
 
     if args.remove_lfs_rules:
         removed = remove_lfs_rules(args.repo_id, token, extensions)
