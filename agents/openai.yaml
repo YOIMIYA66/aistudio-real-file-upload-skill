@@ -1,0 +1,3 @@
+display_name: AI Studio Real File Upload
+short_description: Upload real files to AI Studio dataset repos without LFS pointer mistakes.
+default_prompt: Upload this dataset folder to AI Studio as real files, remove JSONL/JSON/CSV LFS rules, verify sizes and pointer content, and write a dataset README.
