@@ -28,6 +28,8 @@ $env:AISTUDIO_ACCESS_TOKEN = "your_token_here"
 
 Upload a folder as real files. The script first preflights every remote target. `--remove-lfs-rules` is safe to include as a detector: when no matching LFS rule exists, upload continues; when a rule would require a `.gitattributes` write, the command stops before changing `.gitattributes` or uploading any file and prints the exact configuration change that needs separate authorization.
 
+Before the first remote configuration or upload write, the script reads and validates every bound local source into a private temporary snapshot. If any source identity has changed, the command stops before writes. Uploads and size verification use the captured bytes, so later local saves do not change the upload. Large upload sets spill to temporary disk storage, which is released when the command finishes or fails. Remote writes remain separate API operations; a later network or remote-SHA failure can leave earlier approved operations applied.
+
 ```powershell
 $lfsManifest = Join-Path $env:TEMP ("aistudio-lfs-rule-change-{0}.json" -f [guid]::NewGuid().ToString("N"))
 python scripts/upload_real_files.py `
@@ -159,7 +161,6 @@ After upload, confirm all target files meet every condition:
 - decoded content is not a Git LFS pointer beginning with `version https://git-lfs.github.com/spec/v1`
 - `.gitattributes` has no LFS rules for the training-data extensions actually handled by this upload
 - every `.gitattributes` change was separately previewed and authorized against its unique manifest digest and remote SHA
-- no mistaken backslash paths remain in the repo
 
 Before any upload write, the target preflight must complete for the entire upload set. Existing targets are rejected unless overwrite is explicitly requested; a single-file overwrite can be pinned to its approved SHA. A repository-config change is not part of file-upload authority: matching LFS-rule removal is preview-only until the user approves the unique manifest digest and exact remote state/change set. For every deletion request, preview the exact targets first and bind approval to the generated manifest digest. Prefix and backslash cleanup both authorize a fixed repository/path/SHA set; confirmation consumes only that set, skips already-deleted entries for safe retries, and refuses changed objects. Never infer deletion or config-write authority from an upload request.
 

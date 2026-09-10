@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -31,9 +33,10 @@ TOKEN_ENV = "AISTUDIO_ACCESS_TOKEN"
 DEFAULT_LFS_EXTENSIONS = {".jsonl", ".json", ".csv"}
 BACKSLASH_MANIFEST_SCHEMA = 1
 PREFIX_MANIFEST_SCHEMA = 1
-LFS_RULE_MANIFEST_SCHEMA = 1
+LFS_RULE_MANIFEST_SCHEMA = 2
 REPO_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 DRIVE_PATH_PATTERN = re.compile(r"^[A-Za-z]:[\\/]")
+UTF8_BOM = b"\xef\xbb\xbf"
 
 
 def die(message: str) -> None:
@@ -168,16 +171,35 @@ def list_repo_file_entries(repo_id: str, token: str, path: str = "") -> list[dic
     return result
 
 
+def decode_inline_bytes(info: dict[str, Any] | None) -> bytes:
+    if not info:
+        return b""
+    raw = (info.get("content") or "").strip()
+    if not raw:
+        return b""
+    try:
+        return base64.b64decode(raw)
+    except Exception as exc:
+        die(f"Unable to decode remote inline content: {exc}")
+
+
 def decode_inline_content(info: dict[str, Any] | None) -> str:
     if not info:
         return ""
-    raw = (info.get("content") or "").strip()
-    if not raw:
-        return ""
     try:
-        return base64.b64decode(raw).decode("utf-8", errors="replace")
+        return decode_inline_bytes(info).decode("utf-8", errors="replace")
     except Exception:
         return ""
+
+
+def decode_inline_utf8_strict(info: dict[str, Any] | None, label: str) -> tuple[bytes, str, bytes]:
+    raw_bytes = decode_inline_bytes(info)
+    bom = UTF8_BOM if raw_bytes.startswith(UTF8_BOM) else b""
+    body_bytes = raw_bytes[len(bom):]
+    try:
+        return raw_bytes, body_bytes.decode("utf-8"), bom
+    except UnicodeDecodeError as exc:
+        die(f"{label} is not valid UTF-8 and cannot be rewritten safely: {exc}")
 
 
 def is_lfs_pointer(text: str) -> bool:
@@ -273,21 +295,23 @@ def remove_lfs_rules(
         if approved_change is not None:
             die("Remote .gitattributes no longer exists; preview the configuration change again.")
         return []
-    text = decode_inline_content(info)
-    kept: list[str] = []
+
+    _raw_bytes, text, bom = decode_inline_utf8_strict(info, "Remote .gitattributes")
+    kept_chunks: list[str] = []
     removed: list[str] = []
     patterns = {f"*{ext} " for ext in extensions}
-    for line in text.splitlines():
-        if any(line.startswith(pattern) and "filter=lfs" in line for pattern in patterns):
-            removed.append(line)
+    for line in text.splitlines(keepends=True):
+        line_body = line.rstrip("\r\n")
+        if any(line_body.startswith(pattern) and "filter=lfs" in line_body for pattern in patterns):
+            removed.append(line_body)
         else:
-            kept.append(line)
+            kept_chunks.append(line)
     if not removed:
         if approved_change is not None:
             die("The current LFS-rule selection no longer matches the approved manifest.")
         return []
 
-    new_text = "\n".join(kept).rstrip() + "\n"
+    replacement_bytes = bom + "".join(kept_chunks).encode("utf-8")
     current_sha = info.get("sha")
     if not isinstance(current_sha, str) or not current_sha.strip():
         die("Remote .gitattributes has no stable SHA.")
@@ -304,7 +328,7 @@ def remove_lfs_rules(
             current_sha,
             extensions,
             removed,
-            new_text,
+            replacement_bytes,
         )
         print(f"LFS_RULE_MANIFEST\t{resolved_manifest}")
         print(f"LFS_RULE_MANIFEST_SHA256\t{manifest_digest}")
@@ -319,7 +343,7 @@ def remove_lfs_rules(
             f"found {current_sha!r}. Preview and authorize the current rules again."
         )
 
-    expected_replacement_digest = hashlib.sha256(new_text.encode("utf-8")).hexdigest()
+    expected_replacement_digest = hashlib.sha256(replacement_bytes).hexdigest()
     if (
         approved_change["gitattributesSha"] != current_sha
         or approved_change["extensions"] != sorted(extensions)
@@ -335,18 +359,170 @@ def remove_lfs_rules(
         "branch": "master",
         "message": "chore: store dataset text files as plain files",
         "sha": current_sha,
-        "content": base64.b64encode(new_text.encode("utf-8")).decode("ascii"),
+        "content": base64.b64encode(replacement_bytes).decode("ascii"),
     }
     request_json("PUT", api_url(repo_id, ".gitattributes"), token, json=payload)
     return removed
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        if callable(is_junction) and is_junction():
+            return True
+        attributes = getattr(path.lstat(), "st_file_attributes", 0)
+    except OSError as exc:
+        die(f"Unable to inspect local upload source {path}: {exc}")
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def _resolved_local_path(path: Path) -> Path:
+    lexical = path.expanduser()
+    if not lexical.is_absolute():
+        lexical = Path.cwd() / lexical
+    if _is_link_or_reparse(lexical):
+        die(f"Local upload source cannot be a symbolic link, junction, or reparse point: {lexical}")
+    try:
+        return lexical.resolve(strict=True)
+    except OSError as exc:
+        die(f"Local upload source not found or cannot be resolved safely: {lexical}: {exc}")
+
+
+def _assert_within_local_root(root: Path, candidate: Path) -> None:
+    try:
+        common = os.path.commonpath([os.path.normcase(str(root)), os.path.normcase(str(candidate))])
+    except ValueError:
+        die(f"Local upload source escapes the selected directory: {candidate}")
+    if os.path.normcase(common) != os.path.normcase(str(root)):
+        die(f"Local upload source escapes the selected directory: {candidate}")
+
+
+_ConcretePathType = type(Path())
+_BOUND_LOCAL_IDENTITIES: dict[str, tuple[int, int, int, int, int]] = {}
+_BOUND_LOCAL_ROOTS: dict[str, Path | None] = {}
+
+
+def _bound_path_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _local_file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    # Windows stat and fstat can expose different ctime semantics on newer
+    # Python versions. Compare their explicit creation time when available.
+    identity_time_ns = (
+        info.st_birthtime_ns
+        if os.name == "nt" and hasattr(info, "st_birthtime_ns")
+        else getattr(info, "st_ctime_ns", int(info.st_ctime * 1_000_000_000))
+    )
+    return (
+        int(info.st_dev),
+        int(info.st_ino),
+        int(info.st_size),
+        int(getattr(info, "st_mtime_ns", int(info.st_mtime * 1_000_000_000))),
+        int(identity_time_ns),
+    )
+
+
+def _read_bound_local_upload_bytes(path: Path) -> bytes:
+    key = _bound_path_key(path)
+    expected_identity = _BOUND_LOCAL_IDENTITIES.get(key)
+    if expected_identity is None:
+        die(f"Local upload source was not bound before remote preflight: {path}")
+    root = _BOUND_LOCAL_ROOTS.get(key)
+
+    try:
+        if _is_link_or_reparse(path):
+            die(f"Local upload source changed into a link or reparse point after validation: {path}")
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode) or _local_file_identity(before) != expected_identity:
+            die(f"Local upload source changed after validation: {path}")
+
+        with path.open("rb") as source:
+            opened = os.fstat(source.fileno())
+            current = path.lstat()
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or not stat.S_ISREG(current.st_mode)
+                or _local_file_identity(opened) != expected_identity
+                or _local_file_identity(current) != expected_identity
+                or not os.path.samestat(opened, current)
+                or _is_link_or_reparse(path)
+            ):
+                die(f"Local upload source identity changed while opening it: {path}")
+
+            resolved = path.resolve(strict=True)
+            if root is not None:
+                _assert_within_local_root(root, resolved)
+
+            data = source.read()
+
+            opened_after = os.fstat(source.fileno())
+            current_after = path.lstat()
+            if (
+                _local_file_identity(opened_after) != expected_identity
+                or opened_after.st_ctime_ns != opened.st_ctime_ns
+                or _local_file_identity(current_after) != expected_identity
+                or not os.path.samestat(opened_after, current_after)
+                or _is_link_or_reparse(path)
+            ):
+                die(f"Local upload source changed while it was being read: {path}")
+            resolved_after = path.resolve(strict=True)
+            if root is not None:
+                _assert_within_local_root(root, resolved_after)
+            return data
+    except SystemExit:
+        raise
+    except OSError as exc:
+        die(f"Unable to read the bound local upload source {path}: {exc}")
+
+
+class _BoundUploadPath(_ConcretePathType):
+    def read_bytes(self) -> bytes:
+        return _read_bound_local_upload_bytes(self)
+
+
+def validate_local_upload_file(path: Path, root: Path | None = None) -> Path:
+    resolved = _resolved_local_path(path)
+    if not resolved.is_file():
+        die(f"File not found: {resolved}")
+    if root is not None:
+        _assert_within_local_root(root, resolved)
+    try:
+        info = resolved.lstat()
+        resolved_again = resolved.resolve(strict=True)
+    except OSError as exc:
+        die(f"Unable to bind local upload source identity {resolved}: {exc}")
+    if _is_link_or_reparse(resolved) or not stat.S_ISREG(info.st_mode):
+        die(f"Local upload source is no longer a regular file: {resolved}")
+    if root is not None:
+        _assert_within_local_root(root, resolved_again)
+
+    bound = _BoundUploadPath(resolved)
+    key = _bound_path_key(bound)
+    _BOUND_LOCAL_IDENTITIES[key] = _local_file_identity(info)
+    _BOUND_LOCAL_ROOTS[key] = Path(root) if root is not None else None
+    return bound
+
+
+def validate_local_upload_root(path: Path) -> Path:
+    resolved = _resolved_local_path(path)
+    if not resolved.is_dir():
+        die(f"Directory not found: {resolved}")
+    return resolved
+
+
 def iter_files(local_dir: Path) -> list[tuple[Path, str]]:
+    root = validate_local_upload_root(local_dir)
     result: list[tuple[Path, str]] = []
-    for path in sorted(local_dir.rglob("*")):
+    for path in sorted(root.rglob("*")):
+        if _is_link_or_reparse(path):
+            die(f"Local upload directory contains a symbolic link, junction, or reparse point: {path}")
         if path.is_file():
-            rel = normalize_repo_path(path.relative_to(local_dir).as_posix())
-            result.append((path, rel))
+            safe_path = validate_local_upload_file(path, root)
+            rel = normalize_repo_path(path.relative_to(root).as_posix())
+            result.append((safe_path, rel))
     return result
 
 
@@ -360,13 +536,13 @@ def upload_extensions(files: list[tuple[Path, str]], explicit_extensions: str | 
     }
 
 
-def verify_file(repo_id: str, local_path: Path, repo_path: str, token: str) -> bool:
+def verify_file(repo_id: str, local_path: Path, repo_path: str, token: str, expected_size: int | None = None) -> bool:
     info = get_contents(repo_id, repo_path, token)
     if not isinstance(info, dict):
         print(f"BAD\t{repo_path}\tmissing")
         return False
     remote_size = info.get("size")
-    local_size = local_path.stat().st_size
+    local_size = local_path.stat().st_size if expected_size is None else expected_size
     pointer = is_lfs_pointer(decode_inline_content(info))
     is_lfs = info.get("is_lfs")
     ok = remote_size == local_size and is_lfs is False and not pointer
@@ -468,7 +644,7 @@ def write_lfs_rule_manifest(
     gitattributes_sha: str,
     extensions: set[str],
     removed_rules: list[str],
-    replacement_text: str,
+    replacement_bytes: bytes,
 ) -> tuple[Path, str]:
     payload = {
         "schemaVersion": LFS_RULE_MANIFEST_SCHEMA,
@@ -478,7 +654,7 @@ def write_lfs_rule_manifest(
         "gitattributesSha": gitattributes_sha,
         "extensions": sorted(extensions),
         "removedRules": removed_rules,
-        "replacementContentSha256": hashlib.sha256(replacement_text.encode("utf-8")).hexdigest(),
+        "replacementContentSha256": hashlib.sha256(replacement_bytes).hexdigest(),
     }
     return _write_manifest(manifest_path, payload, "LFS-rule change")
 
@@ -828,6 +1004,25 @@ def main() -> None:
     ):
         die("Backslash-path cleanup is a separate mode; do not combine it with upload options.")
 
+    # Validate all local source identity before credential access or any request.
+    root: Path | None = None
+    files: list[tuple[Path, str]] | None = None
+    local_inputs_required = not args.delete_prefix and not (
+        args.delete_backslash_paths and args.confirm_delete_backslash_paths
+    )
+    if local_inputs_required:
+        if args.local_dir:
+            root = validate_local_upload_root(Path(args.local_dir))
+            files = iter_files(root)
+        elif args.local_file:
+            local = validate_local_upload_file(Path(args.local_file))
+            target = normalize_repo_path(args.path_in_repo or local.name)
+            if not target:
+                die("Upload target path cannot be empty.")
+            files = [(local, target)]
+        else:
+            die("Provide --local-dir, --local-file, or --delete-prefix.")
+
     token = token_from_env()
 
     if args.delete_prefix:
@@ -842,23 +1037,12 @@ def main() -> None:
         confirm_backslash_manifest(args.repo_id, token, Path(args.backslash_manifest), args.backslash_manifest_sha256, args.dry_run)
         return
 
-    if args.local_dir:
-        root = Path(args.local_dir).resolve()
-        if not root.is_dir():
-            die(f"Directory not found: {root}")
-        files = iter_files(root)
-    elif args.local_file:
-        local = Path(args.local_file).resolve()
-        if not local.is_file():
-            die(f"File not found: {local}")
-        target = normalize_repo_path(args.path_in_repo or local.name)
-        if not target:
-            die("Upload target path cannot be empty.")
-        files = [(local, target)]
-    else:
-        die("Provide --local-dir, --local-file, or --delete-prefix.")
+    if files is None:
+        die("Internal error: local upload inputs were not prepared.")
 
     if args.delete_backslash_paths:
+        if root is None:
+            die("Backslash-path preview requires a validated local directory.")
         preview_backslash_paths(args.repo_id, token, root, files, Path(args.backslash_manifest))
         return
 
@@ -871,43 +1055,56 @@ def main() -> None:
     )
     extensions = upload_extensions(files, args.extensions)
 
-    if args.remove_lfs_rules:
-        removed = remove_lfs_rules(
-            args.repo_id,
-            token,
-            extensions,
-            manifest_path=Path(args.lfs_rule_manifest),
-            manifest_sha256=args.lfs_rule_manifest_sha256,
-            confirm=args.confirm_lfs_rule_change,
-            expected_gitattributes_sha=args.expected_gitattributes_sha,
-            dry_run=args.dry_run,
-        )
-        rule_action = "WOULD_REMOVE_LFS_RULE" if args.dry_run else "REMOVED_LFS_RULE"
-        for line in removed:
-            print(f"{rule_action}\t{line}")
+    # Freeze the entire bound upload set before any configuration or file write.
+    # Spill larger sets to a private temporary file instead of retaining all bytes
+    # in memory. Later local saves cannot alter the bytes that were validated.
+    upload_sizes: dict[str, int] = {}
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snapshot:
+        if not args.dry_run:
+            for local_path, repo_path in files:
+                data = local_path.read_bytes()
+                snapshot.write(data)
+                upload_sizes[repo_path] = len(data)
+                del data
+            snapshot.seek(0)
 
-    if args.dry_run:
+        if args.remove_lfs_rules:
+            removed = remove_lfs_rules(
+                args.repo_id,
+                token,
+                extensions,
+                manifest_path=Path(args.lfs_rule_manifest),
+                manifest_sha256=args.lfs_rule_manifest_sha256,
+                confirm=args.confirm_lfs_rule_change,
+                expected_gitattributes_sha=args.expected_gitattributes_sha,
+                dry_run=args.dry_run,
+            )
+            rule_action = "WOULD_REMOVE_LFS_RULE" if args.dry_run else "REMOVED_LFS_RULE"
+            for line in removed:
+                print(f"{rule_action}\t{line}")
+
+        if args.dry_run:
+            for _local_path, repo_path in files:
+                print(f"WOULD_UPLOAD\t{repo_path}")
+            return
+
         for _local_path, repo_path in files:
-            print(f"WOULD_UPLOAD\t{repo_path}")
-        return
+            data = snapshot.read(upload_sizes[repo_path])
+            write_file(
+                args.repo_id,
+                repo_path,
+                data,
+                token,
+                f"upload real file {repo_path}",
+                authorized_remote_sha=authorized_targets[repo_path],
+            )
+            print(f"UPLOADED\t{repo_path}\t{len(data)} bytes")
+            del data
 
     failures = 0
-    for local_path, repo_path in files:
-        repo_path = normalize_repo_path(repo_path)
-        data = local_path.read_bytes()
-        write_file(
-            args.repo_id,
-            repo_path,
-            data,
-            token,
-            f"upload real file {repo_path}",
-            authorized_remote_sha=authorized_targets[repo_path],
-        )
-        print(f"UPLOADED\t{repo_path}\t{len(data)} bytes")
-
     if args.verify:
         for local_path, repo_path in files:
-            if not verify_file(args.repo_id, local_path, normalize_repo_path(repo_path), token):
+            if not verify_file(args.repo_id, local_path, repo_path, token, expected_size=upload_sizes[repo_path]):
                 failures += 1
         if not verify_lfs_rules(args.repo_id, token, extensions):
             failures += 1
