@@ -12,6 +12,22 @@
 
 ## TL;DR & 快速开始
 
+### 一键复制给 AI 自动安装
+
+直接复制以下提示词发给 **Codex / Claude Code / Antigravity / Cursor / Qoder CLI**，即可自动安装 Skill、依赖并运行离线单测：
+
+```text
+请帮我在本机安装并验证 Codex Skill YOIMIYA66/aistudio-real-file-upload-skill：
+
+1. 将 `https://github.com/YOIMIYA66/aistudio-real-file-upload-skill.git` 克隆到 Codex Skills 目录：
+   - Windows：`"$env:USERPROFILE\.codex\skills\aistudio-real-file-upload-skill"`
+   - macOS / Linux：`~/.codex/skills/aistudio-real-file-upload-skill`
+   （如果目录已存在，先询问我是更新还是跳过。）
+2. 检查并安装唯一运行依赖 `requests`（`pip install requests`）。
+3. 在该目录运行离线单元测试：`python -B -m unittest discover -s scripts -p "test_upload*.py"`，确认全部通过。
+4. 安全边界：所有测试均为本地离线模拟，绝不索取或写入我的 `AISTUDIO_ACCESS_TOKEN`，也不要对远端仓库执行任何上传或删除操作；完成后提醒我使用时仅通过环境变量设置 `AISTUDIO_ACCESS_TOKEN`。
+```
+
 ### 1. 安装 Skill 与依赖
 
 ```powershell
