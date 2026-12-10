@@ -2,9 +2,9 @@
 
 **Codex Skill：将本地训练数据作为真实文件上传至飞桨 AI Studio / 星河社区数据集仓库，彻底避免 JSONL / JSON / CSV 被误传成 Git LFS pointer。**
 
-[![Codex Skill](https://img.shields.io/badge/Codex-Skill-1f232b?style=flat-square)](SKILL.md)
-[![Baidu AI Studio](https://img.shields.io/badge/Platform-Baidu%20AI%20Studio-0078D4?style=flat-square)](#tldr--快速开始)
-[![Verified Real Files](https://img.shields.io/badge/Guard-No%20LFS%20Pointer%20%C2%B7%20SHA--256%20Manifest-059669?style=flat-square)](#验收标准)
+[![Codex Skill](docs/assets/badges/codex-skill.svg)](SKILL.md)
+[![Baidu AI Studio](docs/assets/badges/platform-baidu-ai-studio.svg)](#tldr--快速开始)
+[![Verified Real Files](docs/assets/badges/guard-no-lfs-pointer-sha-256-manifest.svg)](#验收标准)
 
 > 核心规则与触发边界定义见 [`SKILL.md`](SKILL.md)，数据集说明模板见 [`references/dataset_readme_template.md`](references/dataset_readme_template.md)。
 
