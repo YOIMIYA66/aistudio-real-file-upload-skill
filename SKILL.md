@@ -32,7 +32,7 @@ Before the first remote configuration or upload write, the script reads and vali
 
 ```powershell
 $lfsManifest = Join-Path $env:TEMP ("aistudio-lfs-rule-change-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-dir "D:/path/to/processed" `
   --remove-lfs-rules `
@@ -44,7 +44,7 @@ Upload one new file:
 
 ```powershell
 $lfsManifest = Join-Path $env:TEMP ("aistudio-lfs-rule-change-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-file "D:/path/to/train.jsonl" `
   --path-in-repo train.jsonl `
@@ -58,7 +58,7 @@ If either command stops with `GITATTRIBUTES_CHANGE`, show the displayed `REMOVE_
 ```powershell
 $approvedGitAttributesSha = Read-Host "Approved .gitattributes SHA"
 $approvedLfsManifestSha256 = Read-Host "Approved LFS_RULE_MANIFEST_SHA256"
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-file "D:/path/to/train.jsonl" `
   --path-in-repo train.jsonl `
@@ -79,7 +79,7 @@ Replace an existing single file only when replacement is part of the user's requ
 ```powershell
 $approvedRemoteSha = Read-Host "Approved current remote SHA"
 $lfsManifest = Join-Path $env:TEMP ("aistudio-lfs-rule-change-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-file "D:/path/to/train.jsonl" `
   --path-in-repo train.jsonl `
@@ -96,7 +96,7 @@ Delete a whole folder prefix safely. Prefix cleanup is a separate destructive mo
 
 ```powershell
 $prefixManifest = Join-Path $env:TEMP ("aistudio-prefix-cleanup-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --delete-prefix data/ `
   --delete-prefix-manifest $prefixManifest
@@ -106,7 +106,7 @@ Only after the user explicitly authorizes the displayed prefix path/SHA pairs an
 
 ```powershell
 $approvedPrefixManifestSha256 = Read-Host "Approved PREFIX_MANIFEST_SHA256"
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --delete-prefix data/ `
   --confirm-delete `
@@ -120,7 +120,7 @@ Backslash cleanup is a separate mode: these commands inspect or delete exact rem
 
 ```powershell
 $manifest = Join-Path $env:TEMP ("aistudio-backslash-cleanup-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-dir "D:/path/to/processed" `
   --delete-backslash-paths `
@@ -131,7 +131,7 @@ Only after the user explicitly authorizes the displayed path/SHA pairs and `MANI
 
 ```powershell
 $approvedManifestSha256 = Read-Host "Approved MANIFEST_SHA256"
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --delete-backslash-paths `
   --confirm-delete-backslash-paths `
@@ -142,7 +142,7 @@ python scripts/upload_real_files.py `
 Publish a new dataset README:
 
 ```powershell
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-file README.md `
   --path-in-repo README.md `
