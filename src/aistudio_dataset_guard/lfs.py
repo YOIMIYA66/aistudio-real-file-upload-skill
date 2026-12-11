@@ -6,9 +6,8 @@ import base64
 import hashlib
 from pathlib import Path
 
-from . import client, manifest, reporters
+from . import client, config, manifest, reporters
 from .exceptions import (
-    GuardError,
     ManifestAuthError,
     PreflightError,
     RemoteError,
@@ -21,6 +20,28 @@ def is_lfs_pointer(text: str) -> bool:
     return text.startswith("version https://git-lfs.github.com/spec/v1") and "\noid sha256:" in text
 
 
+def line_matches_lfs_extensions(line_body: str, extensions: set[str]) -> bool:
+    """Return True if a .gitattributes line assigns ``filter=lfs`` to any extension in ``extensions``."""
+
+    stripped = line_body.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    tokens = stripped.split()
+    if len(tokens) < 2:
+        return False
+    pattern = tokens[0].lower()
+    attrs = tokens[1:]
+    if "filter=lfs" not in attrs:
+        return False
+    return any(pattern.endswith(f"*{ext.lower()}") for ext in extensions)
+
+
+def _get_gitattributes(repo_id: str, token: str, branch: str) -> object:
+    if branch == config.DEFAULT_BRANCH:
+        return client.get_contents(repo_id, ".gitattributes", token)
+    return client.get_contents(repo_id, ".gitattributes", token, branch=branch)
+
+
 def remove_lfs_rules(
     repo_id: str,
     token: str,
@@ -31,6 +52,7 @@ def remove_lfs_rules(
     confirm: bool = False,
     expected_gitattributes_sha: str | None = None,
     dry_run: bool = False,
+    branch: str = config.DEFAULT_BRANCH,
 ) -> list[str]:
     approved_change = None
     if confirm:
@@ -47,7 +69,7 @@ def remove_lfs_rules(
                 error=ManifestAuthError,
             )
         return []
-    info = client.get_contents(repo_id, ".gitattributes", token)
+    info = _get_gitattributes(repo_id, token, branch)
     if not isinstance(info, dict):
         if approved_change is not None:
             die(
@@ -59,10 +81,9 @@ def remove_lfs_rules(
     _raw_bytes, text, bom = client.decode_inline_utf8_strict(info, "Remote .gitattributes")
     kept_chunks: list[str] = []
     removed: list[str] = []
-    patterns = {f"*{ext} " for ext in extensions}
     for line in text.splitlines(keepends=True):
         line_body = line.rstrip("\r\n")
-        if any(line_body.startswith(pattern) and "filter=lfs" in line_body for pattern in patterns):
+        if line_matches_lfs_extensions(line_body, extensions):
             removed.append(line_body)
         else:
             kept_chunks.append(line)
@@ -133,9 +154,10 @@ def remove_lfs_rules(
             current_sha,
             replacement_bytes,
             "chore: store dataset text files as plain files",
+            branch=branch,
         )
     except BaseException:
-        _restore_gitattributes(repo_id, token, _raw_bytes)
+        _restore_gitattributes(repo_id, token, _raw_bytes, branch=branch)
         raise
     return removed
 
@@ -146,11 +168,13 @@ def _write_gitattributes(
     sha: str,
     content: bytes,
     message: str,
+    *,
+    branch: str = config.DEFAULT_BRANCH,
 ) -> None:
     """Write one .gitattributes revision bound to an expected remote SHA."""
 
     payload = {
-        "branch": "master",
+        "branch": branch,
         "message": message,
         "sha": sha,
         "content": base64.b64encode(content).decode("ascii"),
@@ -158,11 +182,17 @@ def _write_gitattributes(
     client.request_json("PUT", client.api_url(repo_id, ".gitattributes"), token, json=payload)
 
 
-def _restore_gitattributes(repo_id: str, token: str, original_bytes: bytes) -> None:
+def _restore_gitattributes(
+    repo_id: str,
+    token: str,
+    original_bytes: bytes,
+    *,
+    branch: str = config.DEFAULT_BRANCH,
+) -> None:
     """Best-effort rollback after a failed or partial .gitattributes write."""
 
     try:
-        info = client.get_contents(repo_id, ".gitattributes", token)
+        info = _get_gitattributes(repo_id, token, branch)
         if not isinstance(info, dict):
             return
         sha = info.get("sha")
@@ -176,25 +206,30 @@ def _restore_gitattributes(repo_id: str, token: str, original_bytes: bytes) -> N
             sha,
             original_bytes,
             "chore: restore .gitattributes after a failed LFS-rule change",
+            branch=branch,
         )
         reporters.line("RESTORED_GITATTRIBUTES\t.gitattributes")
-    except GuardError:
+    except Exception:  # noqa: BLE001 - rollback must never mask the primary failure
         reporters.note(
             "Rollback failed: restore .gitattributes manually from the previewed manifest."
         )
 
 
-def verify_lfs_rules(repo_id: str, token: str, extensions: set[str]) -> bool:
+def verify_lfs_rules(
+    repo_id: str,
+    token: str,
+    extensions: set[str],
+    *,
+    branch: str = config.DEFAULT_BRANCH,
+) -> bool:
     if not extensions:
         reporters.line("OK\tNo uploaded training-data extensions require LFS rule checks")
         return True
-    info = client.get_contents(repo_id, ".gitattributes", token)
+    info = _get_gitattributes(repo_id, token, branch)
     text = client.decode_inline_content(info if isinstance(info, dict) else None)
-    bad = []
-    for line in text.splitlines():
-        for ext in extensions:
-            if line.startswith(f"*{ext} ") and "filter=lfs" in line:
-                bad.append(line)
+    bad = [
+        line for line in text.splitlines() if line_matches_lfs_extensions(line, extensions)
+    ]
     if bad:
         reporters.line("BAD_LFS_RULES")
         for line in bad:

@@ -1,12 +1,12 @@
 # AI Studio Dataset Guard
 
-[![Codex Skill](docs/assets/badges/codex-skill.svg)](SKILL.md)
-[![Baidu AI Studio](docs/assets/badges/platform-baidu-ai-studio.svg)](#快速开始)
-[![Verified Real Files](docs/assets/badges/guard-no-lfs-pointer-sha-256-manifest.svg)](#六项安全能力)
+[![Codex Skill](https://raw.githubusercontent.com/YOIMIYA66/aistudio-real-file-upload-skill/main/docs/assets/badges/codex-skill.svg)](https://github.com/YOIMIYA66/aistudio-real-file-upload-skill/blob/main/SKILL.md)
+[![Baidu AI Studio](https://raw.githubusercontent.com/YOIMIYA66/aistudio-real-file-upload-skill/main/docs/assets/badges/platform-baidu-ai-studio.svg)](#快速开始)
+[![Verified Real Files](https://raw.githubusercontent.com/YOIMIYA66/aistudio-real-file-upload-skill/main/docs/assets/badges/guard-no-lfs-pointer-sha-256-manifest.svg)](#六项安全能力)
 
-**给飞桨 AI Studio / 星河社区数据集仓库用的"安全上传守卫"：上传前预检、Git LFS 防护、上传后远端校验、Manifest SHA-256 授权清理、本地快照保护。**
+**给飞桨 AI Studio / 星河社区数据集仓库用的"安全上传守卫"：上传前预检、深度数据体检、Git LFS 防护、增量同步、上传后并发校验、Manifest SHA-256 授权清理与 Dataset Card 生成。**
 
-`aistudio-sdk` 解决"怎么上传"，本项目解决"**绝不静默上传坏文件或 LFS Pointer，绝不无授权删除远端数据**"。
+`aistudio-sdk` 解决"怎么上传"，本项目解决"**绝不静默上传坏文件或 LFS Pointer，绝不无授权删除远端数据，大目录也能并发预检与断点续传**"。
 
 ## 为什么不是官方 `aistudio-sdk`
 
@@ -14,15 +14,16 @@
 | :--- | :---: | :---: |
 | 基础数据集上传 | ✅ | ✅ |
 | Git LFS 规则检测与受控修改（含失败回滚） | ❌ | ✅ |
-| 上传前远端目标冲突预检 | ❌ | ✅ |
-| 上传后远端大小与 LFS Pointer 校验 | ❌ | ✅ |
-| 本地文件身份绑定与内容快照保护 | ❌ | ✅ |
+| 上传前远端目标冲突预检与深度数据体检（`check --deep`） | ❌ | ✅ |
+| 增量同步与断点续传（`--skip-unchanged` / `sync` 计划） | ❌ | ✅ |
+| 连接池复用与并发只读预检/校验（`--workers`） | ❌ | ✅ |
+| 本地文件身份绑定与内容快照保护（防 TOCTOU） | ❌ | ✅ |
 | Manifest SHA-256 授权的远端清理（默认只校验） | ❌ | ✅ |
-| Agent / CI 友好的 `--json` 输出与确定性退出码 | ❌ | ✅ |
+| Agent / CI 友好的 `--json` 输出、确定性退出码与 Python SDK | ❌ | ✅ |
 
 ## 安装
 
-```powershell
+```bash
 pipx install aistudio-dataset-guard      # 推荐：隔离环境
 # 或
 pip install aistudio-dataset-guard
@@ -33,72 +34,80 @@ pip install aistudio-dataset-guard
 唯一运行依赖是 `requests`。Token 只通过环境变量注入，切勿写入脚本、README 或 Git URL：
 
 ```powershell
+# PowerShell
 $env:AISTUDIO_ACCESS_TOKEN = "your_token_here"
+```
+
+```bash
+# Bash / Zsh
+export AISTUDIO_ACCESS_TOKEN="your_token_here"
 ```
 
 ## 快速开始
 
-```powershell
-# 1. 纯只读预检：本地疑似 Pointer、远端 LFS 规则、远端目标冲突
-aistudio-guard check "D:/path/to/processed" --repo-id <owner>/<dataset-repo>
+```bash
+# 1. 纯只读预检 + 深度数据体检（LFS Pointer、空文件、非法 UTF-8、断行 JSONL、大文件预警）
+aistudio-guard check ./processed --deep --repo-id <owner>/<dataset-repo>
 
-# 2. 受保护上传闭环：预检 → 快照锁定 → 上传 → 远端复核
-aistudio-guard upload "D:/path/to/processed" --repo-id <owner>/<dataset-repo> --verify
+# 2. 受保护上传闭环（自动跳过远端 Git blob SHA 相同的未变更文件，支持断点续传）
+aistudio-guard upload ./processed --repo-id <owner>/<dataset-repo> --skip-unchanged --verify
 
-# 3. 事后独立审计（不上传，只核对远端）
-aistudio-guard verify "D:/path/to/processed" --repo-id <owner>/<dataset-repo>
+# 3. Terraform 风格差异计划（先看 ADD / UPDATE / SKIP / REMOTE_ONLY，再决定是否 --apply）
+aistudio-guard sync ./processed --repo-id <owner>/<dataset-repo>
+aistudio-guard sync ./processed --repo-id <owner>/<dataset-repo> --apply --verify
 
-# 4. 环境自检
+# 4. 一键生成带真实文件清单与样本 Schema 的 Dataset Card
+aistudio-guard init-card ./processed --repo-id <owner>/<dataset-repo> --output ./processed/README.md
+
+# 5. 事后独立并发审计（不上传，只核对远端）
+aistudio-guard verify ./processed --repo-id <owner>/<dataset-repo> --workers 4
+
+# 6. 环境自检
 aistudio-guard doctor
 ```
 
-任何子命令都可以加 `--json`：此时 **stdout 只有一份 JSON 文档**，进度与诊断全部走 stderr。
+任何子命令都可以加 `--json`：此时 **stdout 只有一份 JSON 文档**，进度与诊断全部走 stderr，且 Token 在所有通道强制脱敏。
 
-```json
-{
-  "artifacts": ["C:/temp/aistudio-prefix-cleanup-xxxx.json"],
-  "category": null,
-  "code": 0,
-  "digests": ["9f2c…"],
-  "errors": [],
-  "events": [{ "event": "CHECK_OK", "fields": { "values": ["no findings"] } }],
-  "status": "ok",
-  "tool": "aistudio-dataset-guard",
-  "version": "0.1.0"
-}
-```
+## 子命令一览
+
+| 子命令 | 作用 | 写远端 |
+| --- | --- | :---: |
+| `check <path>` | 只读预检（LFS Pointer、`.gitattributes` 防护、远端冲突；`--deep` 深度体检） | 否 |
+| `upload <path>` | 预检 → 快照 → 上传 → 校验，支持 `--skip-unchanged`、`--workers`、`--branch`、`--dry-run` | 是 |
+| `sync <dir>` | 对比本地与远端 Git blob SHA，输出 `ADD/UPDATE/SKIP/REMOTE_ONLY` 计划；`--apply` 执行上传 | 仅 `--apply` |
+| `verify <path>` | 并发审计远端大小、`is_lfs` 标记与 `.gitattributes` | 否 |
+| `clean` | 按 manifest 预览 / 校验 / `--apply` 删除（支持 `--prefix` 与 `--backslash`） | 仅 `--apply` |
+| `init-card <dir>` | 扫描本地目录统计文件数、体积、行数与 Schema，生成标准 Dataset Card | 否 |
+| `doctor` | 解释器、依赖、Token、端点健康自检 | 否 |
 
 ## 六项安全能力
 
 1. **上传前预检**：目标已存在、目标是目录、远端 SHA 漂移、`.gitattributes` 不作为普通上传目标——全部在写入前拦截。
-2. **Git LFS 防护**：检测 `.gitattributes` 中的 `filter=lfs` 规则；修改必须走"预览 → 人工确认 SHA 与 manifest digest → 确认执行"两阶段，写失败自动回滚原内容。
-3. **上传后校验**：逐文件核对远端字节数、`is_lfs=False`、正文不是 LFS Pointer，并复查 `.gitattributes`。
+2. **Git LFS 防护**：检测 `.gitattributes` 中的 `filter=lfs` 规则（支持空格/Tab、大小写与目录前缀通配）；修改必须走“预览 → 人工确认 SHA 与 manifest digest → 确认执行”两阶段，写失败自动回滚原内容。
+3. **上传后校验**：逐文件并发核对远端字节数、`is_lfs=False`、正文不是 LFS Pointer，并复查 `.gitattributes`。
 4. **Manifest 授权清理**：删除只允许 manifest 中列出的 `path + sha`；digest 不符、仓库不符、越出授权前缀一律拒绝。
 5. **本地快照保护**：上传前绑定文件身份（dev/ino/size/mtime/ctime），读取前后二次校验，中途被替换或变成符号链接立即中止。
-6. **可审计输出**：人类可读的 TAB 协议保持不变，`--json` 提供机器契约，Token 在所有输出中强制脱敏。
+6. **可审计输出**：人类可读的 TAB 协议保持不变，`--json` 提供机器契约，Token 在所有人类输出、stderr 与 JSON 错误字段中强制脱敏。
 
-## 子命令
+## Python SDK
 
-| 子命令 | 作用 | 写远端 |
-| --- | --- | :---: |
-| `check <path>` | 只读预检（本地 Pointer、远端 LFS 规则、目标冲突） | 否 |
-| `upload <path>` | 预检 → 快照 → 上传 → 校验，支持 `--dry-run` | 是 |
-| `verify <path>` | 事后审计远端大小与 Pointer 状态 | 否 |
-| `clean` | 按 manifest 预览 / 校验 / `--apply` 删除 | 仅 `--apply` |
-| `doctor` | 解释器、依赖、Token、端点连通性自检 | 否 |
+除了 CLI，也可以直接在训练/数据流水线脚本中以库的方式调用：
 
-### 受控清理两阶段
+```python
+from aistudio_dataset_guard import GuardClient
 
-```powershell
-# 1. 预览并生成 manifest（不删除任何东西）
-aistudio-guard clean --repo-id <owner>/<dataset-repo> --prefix data/ --manifest $prefixManifest
+guard = GuardClient("Owner/my-dataset", branch="master", workers=4)
 
-# 2. 人工核对清单与 PREFIX_MANIFEST_SHA256 后执行
-aistudio-guard clean --repo-id <owner>/<dataset-repo> --prefix data/ --manifest $prefixManifest `
-  --manifest-sha256 $approvedDigest --apply
+# 1. 本地深度体检
+findings = guard.check("./processed", deep=True, remote=False)
+
+# 2. 查看增量同步计划
+plan = guard.plan_sync("./processed")
+print(plan.summary())  # {'add': 2, 'update': 1, 'skip': 10, 'remote_only': 0}
+
+# 3. 增量上传并校验
+uploaded = guard.upload("./processed", skip_unchanged=True, verify_after=True)
 ```
-
-不传 `--apply` 时只做校验（`dry_run`），远端不会被改动。历史误传的 Windows 反斜杠路径用 `--backslash` 模式清理。
 
 ## 退出码
 
@@ -116,49 +125,23 @@ aistudio-guard clean --repo-id <owner>/<dataset-repo> --prefix data/ --manifest 
 
 0.1.0 之前的单脚本用法完全保留：所有旧 flag 与 TAB 输出协议不变，`scripts/upload_real_files.py` 现在是转发到同一 CLI 的薄壳。
 
-```powershell
-aistudio-guard --repo-id <owner>/<dataset-repo> --local-dir "D:/path/to/processed" --verify
-python scripts/upload_real_files.py --repo-id <owner>/<dataset-repo> --local-dir "D:/path/to/processed" --verify
+```bash
+aistudio-guard --repo-id <owner>/<dataset-repo> --local-dir ./processed --verify
+python scripts/upload_real_files.py --repo-id <owner>/<dataset-repo> --local-dir ./processed --verify
 ```
 
-## 仓库结构
+## 开发与发布
 
-```text
-aistudio-dataset-guard/
-├── src/aistudio_dataset_guard/
-│   ├── cli.py          # 子命令路由 + 旧版 flag 模式 + 退出码映射
-│   ├── client.py       # AI Studio contents API（只对幂等 GET 重试）
-│   ├── paths.py        # 仓库标识与路径校验
-│   ├── snapshot.py     # 本地源身份绑定与读取期漂移保护
-│   ├── lfs.py          # Pointer 识别、受控 .gitattributes 修改与回滚
-│   ├── manifest.py     # Manifest 生成、digest 绑定与校验
-│   ├── verifier.py     # 远端目标预检与上传后校验
-│   ├── cleanup.py      # 前缀 / 反斜杠路径的授权清理
-│   ├── reporters.py    # 人类协议、JSON 契约与脱敏
-│   ├── models.py       # 结构化报告
-│   ├── config.py       # 环境变量与 Token
-│   └── exceptions.py   # 分层异常与退出码
-├── tests/              # 离线测试（无网络、无 Token）
-├── scripts/upload_real_files.py   # 旧入口兼容壳
-├── SKILL.md            # Codex / Agent Skill 指令
-└── references/dataset_readme_template.md
-```
-
-## 开发
-
-```powershell
+```bash
 pip install -e ".[dev]"
 python -m pytest
 ruff check src tests
-python -m build
+python -m build && twine check dist/*
 ```
 
-测试全部离线（模拟请求），不需要真实 Token，也不会向远端上传或删除任何数据。
-
-## 发布（维护者）
-
-1. 在 PyPI 添加 Trusted Publisher：project `aistudio-dataset-guard`、owner `YOIMIYA66`、repository、workflow `publish.yml`、environment `pypi`。
-2. 打 tag 触发 `.github/workflows/publish.yml`（OIDC，无需 API Token）。
+维护者发布步骤：
+1. 在 PyPI（及可选 TestPyPI）添加 Trusted Publisher：project `aistudio-dataset-guard`、owner `YOIMIYA66`、repository `aistudio-real-file-upload-skill`、workflow `publish.yml`、environment `pypi`（或 `testpypi`）。
+2. 可先在 GitHub Actions 手动触发 `Publish to PyPI`（选 `testpypi`）演练，确认无误后打 `v0.1.0` tag 自动完成校验、PyPI 发布与 GitHub Release 创建。
 
 ## License
 

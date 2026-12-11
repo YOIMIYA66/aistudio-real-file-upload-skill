@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import os
 import stat
+import threading
 from pathlib import Path
 
 from . import paths
 from .exceptions import PreflightError, SnapshotDriftError, UsageError, die
 
 DEFAULT_LFS_EXTENSIONS = {".jsonl", ".json", ".csv"}
+
+_LOCK = threading.RLock()
 
 
 def _is_link_or_reparse(path: Path) -> bool:
@@ -86,15 +89,16 @@ def _local_file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]
     )
 
 
-def _read_bound_local_upload_bytes(path: Path) -> bytes:
+def _read_bound_local_upload_bytes(path: Path, *, max_bytes: int | None = None) -> bytes:
     key = _bound_path_key(path)
-    expected_identity = _BOUND_LOCAL_IDENTITIES.get(key)
+    with _LOCK:
+        expected_identity = _BOUND_LOCAL_IDENTITIES.get(key)
+        root = _BOUND_LOCAL_ROOTS.get(key)
     if expected_identity is None:
         die(
             f"Local upload source was not bound before remote preflight: {path}",
             error=SnapshotDriftError,
         )
-    root = _BOUND_LOCAL_ROOTS.get(key)
 
     try:
         if _is_link_or_reparse(path):
@@ -126,7 +130,7 @@ def _read_bound_local_upload_bytes(path: Path) -> bytes:
             if root is not None:
                 _assert_within_local_root(root, resolved)
 
-            data = source.read()
+            data = source.read() if max_bytes is None else source.read(max_bytes)
 
             opened_after = os.fstat(source.fileno())
             current_after = path.lstat()
@@ -149,6 +153,12 @@ def _read_bound_local_upload_bytes(path: Path) -> bytes:
         raise
     except OSError as exc:
         die(f"Unable to read the bound local upload source {path}: {exc}", error=SnapshotDriftError)
+
+
+def read_bound_prefix(path: Path, max_bytes: int = 512) -> bytes:
+    """Read up to ``max_bytes`` from a bound local file with identity verification."""
+
+    return _read_bound_local_upload_bytes(path, max_bytes=max_bytes)
 
 
 class _BoundUploadPath(_ConcretePathType):
@@ -176,8 +186,9 @@ def validate_local_upload_file(path: Path, root: Path | None = None) -> Path:
 
     bound = _BoundUploadPath(resolved)
     key = _bound_path_key(bound)
-    _BOUND_LOCAL_IDENTITIES[key] = _local_file_identity(info)
-    _BOUND_LOCAL_ROOTS[key] = Path(root) if root is not None else None
+    with _LOCK:
+        _BOUND_LOCAL_IDENTITIES[key] = _local_file_identity(info)
+        _BOUND_LOCAL_ROOTS[key] = Path(root) if root is not None else None
     return bound
 
 

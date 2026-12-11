@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import (
@@ -14,6 +15,7 @@ from . import (
     cleanup,
     client,
     config,
+    inspector,
     lfs,
     models,
     paths,
@@ -31,6 +33,33 @@ from .exceptions import (
 )
 
 local_sources = snapshot
+
+SUBCOMMANDS = ("check", "upload", "verify", "sync", "clean", "init-card", "doctor")
+
+TOP_LEVEL_HELP = """\
+usage: aistudio-guard [--json] [--version] <command> [options]
+       aistudio-guard --repo-id OWNER/REPO [--local-dir DIR | --local-file FILE] [legacy options]
+
+Safety-first dataset upload guard for Baidu AI Studio dataset repositories.
+
+commands:
+  check       Read-only preflight (local LFS pointers, optional --deep health check, remote conflicts)
+  upload      Preflight, snapshot, upload (with --skip-unchanged / --workers) and verify real files
+  verify      Post-hoc audit of remote file sizes, is_lfs flags and .gitattributes
+  sync        Terraform-style diff plan (ADD / UPDATE / SKIP / REMOTE_ONLY) with optional --apply
+  clean       Manifest-authorized remote cleanup (--prefix or --backslash; requires --apply to delete)
+  init-card   Generate a Dataset Card README.md with real file inventory and schema sample
+  doctor      Environment, token and endpoint health check
+
+global options:
+  --json      Emit exactly one machine-readable JSON report on stdout (diagnostics go to stderr)
+  -V, --version
+              Show package version and exit
+  -h, --help  Show this help message and exit
+
+Run `aistudio-guard <command> --help` for subcommand options.
+Legacy single-script flags (`--repo-id ... --local-dir ...`) remain fully supported.
+"""
 
 
 def _build_legacy_parser() -> argparse.ArgumentParser:
@@ -50,8 +79,24 @@ def _build_legacy_parser() -> argparse.ArgumentParser:
         help="Explicitly allow replacing upload targets that already exist",
     )
     parser.add_argument(
+        "--skip-unchanged",
+        action="store_true",
+        help="Skip uploading targets whose remote Git blob SHA already matches the local file",
+    )
+    parser.add_argument(
         "--expected-remote-sha",
         help="For --local-file overwrite, require the target to have this exact SHA",
+    )
+    parser.add_argument(
+        "--branch",
+        default=config.default_branch(),
+        help="Target Git branch (default: master or $AISTUDIO_DEFAULT_BRANCH)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Concurrent workers for read-only preflight and verification (default: 1 in legacy mode)",
     )
     parser.add_argument(
         "--delete-prefix",
@@ -125,10 +170,49 @@ def _build_legacy_parser() -> argparse.ArgumentParser:
         default=None,
         help="Explicit comma-separated LFS extensions; default derives only from files in this upload",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit a single machine-readable JSON document on stdout",
+    )
     return parser
 
 
+def _write_remote_file(
+    repo_id: str,
+    repo_path: str,
+    data: bytes,
+    token: str,
+    message: str,
+    *,
+    authorized_remote_sha: str | None,
+    branch: str,
+) -> None:
+    if branch == config.DEFAULT_BRANCH:
+        client.write_file(
+            repo_id,
+            repo_path,
+            data,
+            token,
+            message,
+            authorized_remote_sha=authorized_remote_sha,
+        )
+    else:
+        client.write_file(
+            repo_id,
+            repo_path,
+            data,
+            token,
+            message,
+            authorized_remote_sha=authorized_remote_sha,
+            branch=branch,
+        )
+
+
 def _run_legacy(args: argparse.Namespace) -> None:
+    branch = getattr(args, "branch", config.DEFAULT_BRANCH) or config.DEFAULT_BRANCH
+    workers = max(1, getattr(args, "workers", 1) or 1)
+    skip_unchanged = bool(getattr(args, "skip_unchanged", False))
 
     paths.normalize_repo_id(args.repo_id)
     if args.path_in_repo is not None:
@@ -291,76 +375,110 @@ def _run_legacy(args: argparse.Namespace) -> None:
         )
         return
 
-    authorized_targets = verifier.preflight_upload_targets(
-        args.repo_id,
-        token,
-        files,
-        overwrite_existing=args.overwrite_existing,
-        expected_remote_sha=args.expected_remote_sha,
+    use_extended_preflight = (
+        (branch != config.DEFAULT_BRANCH or workers > 1 or skip_unchanged)
+        and getattr(verifier.preflight_upload_targets, "__module__", "")
+        == "aistudio_dataset_guard.verifier"
     )
-    extensions = local_sources.upload_extensions(files, args.extensions)
+    if use_extended_preflight:
+        authorized_targets = inspector.preflight_upload_targets(
+            args.repo_id,
+            token,
+            files,
+            overwrite_existing=args.overwrite_existing,
+            expected_remote_sha=args.expected_remote_sha,
+            branch=branch,
+            workers=workers,
+            skip_unchanged=skip_unchanged,
+        )
+    else:
+        authorized_targets = verifier.preflight_upload_targets(
+            args.repo_id,
+            token,
+            files,
+            overwrite_existing=args.overwrite_existing,
+            expected_remote_sha=args.expected_remote_sha,
+        )
+    active_files = [
+        (local_path, repo_path)
+        for local_path, repo_path in files
+        if authorized_targets[repo_path] != inspector.SKIP_UNCHANGED_MARKER
+    ]
+    extensions = local_sources.upload_extensions(active_files, args.extensions)
 
     # Freeze the entire bound upload set before any configuration or file write.
     # Spill larger sets to a private temporary file instead of retaining all bytes
     # in memory. Later local saves cannot alter the bytes that were validated.
     upload_sizes: dict[str, int] = {}
-    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snapshot:
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snapshot_buf:
         if not args.dry_run:
-            for local_path, repo_path in files:
+            for local_path, repo_path in active_files:
                 data = local_path.read_bytes()
-                snapshot.write(data)
+                if len(data) > config.LARGE_FILE_WARN_BYTES:
+                    reporters.note(
+                        f"WARNING: {repo_path} is {len(data)} bytes and may approach contents API limits."
+                    )
+                snapshot_buf.write(data)
                 upload_sizes[repo_path] = len(data)
                 del data
-            snapshot.seek(0)
+            snapshot_buf.seek(0)
 
         if args.remove_lfs_rules:
-            removed = lfs.remove_lfs_rules(
-                args.repo_id,
-                token,
-                extensions,
-                manifest_path=Path(args.lfs_rule_manifest),
-                manifest_sha256=args.lfs_rule_manifest_sha256,
-                confirm=args.confirm_lfs_rule_change,
-                expected_gitattributes_sha=args.expected_gitattributes_sha,
-                dry_run=args.dry_run,
-            )
+            lfs_kwargs: dict[str, object] = {
+                "manifest_path": Path(args.lfs_rule_manifest),
+                "manifest_sha256": args.lfs_rule_manifest_sha256,
+                "confirm": args.confirm_lfs_rule_change,
+                "expected_gitattributes_sha": args.expected_gitattributes_sha,
+                "dry_run": args.dry_run,
+            }
+            if branch != config.DEFAULT_BRANCH:
+                lfs_kwargs["branch"] = branch
+            removed = lfs.remove_lfs_rules(args.repo_id, token, extensions, **lfs_kwargs)
             rule_action = "WOULD_REMOVE_LFS_RULE" if args.dry_run else "REMOVED_LFS_RULE"
             for line in removed:
                 reporters.line(f"{rule_action}\t{line}")
 
         if args.dry_run:
-            for _local_path, repo_path in files:
+            for _local_path, repo_path in active_files:
                 reporters.line(f"WOULD_UPLOAD\t{repo_path}")
             return
 
-        for _local_path, repo_path in files:
-            data = snapshot.read(upload_sizes[repo_path])
-            client.write_file(
+        total = len(active_files)
+        for index, (_local_path, repo_path) in enumerate(active_files, start=1):
+            data = snapshot_buf.read(upload_sizes[repo_path])
+            reporters.progress(index, total, f"Uploading {repo_path} ({len(data)} bytes)")
+            _write_remote_file(
                 args.repo_id,
                 repo_path,
                 data,
                 token,
                 f"upload real file {repo_path}",
                 authorized_remote_sha=authorized_targets[repo_path],
+                branch=branch,
             )
             reporters.line(f"UPLOADED\t{repo_path}\t{len(data)} bytes")
             del data
 
     failures = 0
     if args.verify:
-        for local_path, repo_path in files:
-            if not verifier.verify_file(
-                args.repo_id, local_path, repo_path, token, expected_size=upload_sizes[repo_path]
-            ):
-                failures += 1
-        if not lfs.verify_lfs_rules(args.repo_id, token, extensions):
+        failures += inspector.verify_files(
+            args.repo_id,
+            active_files,
+            token,
+            expected_sizes=upload_sizes,
+            branch=branch,
+            workers=workers,
+        )
+        verify_lfs_ok = (
+            lfs.verify_lfs_rules(args.repo_id, token, extensions)
+            if branch == config.DEFAULT_BRANCH
+            else lfs.verify_lfs_rules(args.repo_id, token, extensions, branch=branch)
+        )
+        if not verify_lfs_ok:
             failures += 1
 
     if failures:
         die(f"Verification failed for {failures} check(s).", error=VerificationError)
-
-
-SUBCOMMANDS = ("check", "upload", "verify", "clean", "doctor")
 
 
 def _emit_report(code: int, category: str | None = None, message: str | None = None) -> None:
@@ -368,13 +486,14 @@ def _emit_report(code: int, category: str | None = None, message: str | None = N
 
     if not reporters.json_mode():
         return
+    safe_errors = [reporters.redact(message)] if message else []
     report = models.Report(
         tool="aistudio-dataset-guard",
         version=__version__,
         status="ok" if code == 0 else "error",
         code=code,
         category=category,
-        errors=[message] if message else [],
+        errors=safe_errors,
         artifacts=reporters.artifacts(),
         digests=reporters.digests(),
         events=reporters.events(),
@@ -386,7 +505,7 @@ def _collect_files(path: str, path_in_repo: str | None) -> list[tuple[Path, str]
     """Bind local sources and pair them with their repository paths."""
 
     candidate = Path(path)
-    if candidate.is_dir():
+    if candidate.exists() and not candidate.is_symlink() and candidate.is_dir():
         return snapshot.iter_files(candidate)
     local = snapshot.validate_local_upload_file(candidate)
     target = paths.normalize_repo_path(path_in_repo or local.name)
@@ -408,7 +527,14 @@ def _cmd_upload(rest: list[str]) -> None:
     )
     parser.add_argument("--path-in-repo", help="Target repo file path for a single file")
     parser.add_argument("--overwrite-existing", action="store_true")
+    parser.add_argument(
+        "--skip-unchanged",
+        action="store_true",
+        help="Skip files whose remote Git blob SHA already matches local bytes",
+    )
     parser.add_argument("--expected-remote-sha")
+    parser.add_argument("--branch", default=config.default_branch())
+    parser.add_argument("--workers", type=int, default=config.DEFAULT_WORKERS)
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--remove-lfs-rules", action="store_true")
@@ -417,10 +543,14 @@ def _cmd_upload(rest: list[str]) -> None:
     parser.add_argument("--lfs-rule-manifest")
     parser.add_argument("--lfs-rule-manifest-sha256")
     parser.add_argument("--extensions")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
     args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
 
+    candidate = Path(args.path)
     legacy = ["--repo-id", args.repo_id]
-    if Path(args.path).is_dir():
+    if candidate.exists() and not candidate.is_symlink() and candidate.is_dir():
         legacy += ["--local-dir", args.path]
     else:
         legacy += ["--local-file", args.path]
@@ -431,11 +561,14 @@ def _cmd_upload(rest: list[str]) -> None:
         ("--lfs-rule-manifest", args.lfs_rule_manifest),
         ("--lfs-rule-manifest-sha256", args.lfs_rule_manifest_sha256),
         ("--extensions", args.extensions),
+        ("--branch", args.branch),
+        ("--workers", str(max(1, args.workers))),
     ):
         if value:
             legacy += [flag, value]
     for flag, enabled in (
         ("--overwrite-existing", args.overwrite_existing),
+        ("--skip-unchanged", args.skip_unchanged),
         ("--verify", args.verify),
         ("--dry-run", args.dry_run),
         ("--remove-lfs-rules", args.remove_lfs_rules),
@@ -447,7 +580,7 @@ def _cmd_upload(rest: list[str]) -> None:
 
 
 def _cmd_check(rest: list[str]) -> None:
-    """Read-only preflight: local pointers, remote LFS rules and target conflicts."""
+    """Read-only preflight: local pointers, optional deep health, remote LFS rules and conflicts."""
 
     parser = argparse.ArgumentParser(
         prog="aistudio-guard check",
@@ -459,32 +592,70 @@ def _cmd_check(rest: list[str]) -> None:
     )
     parser.add_argument("--path-in-repo")
     parser.add_argument("--extensions")
+    parser.add_argument("--branch", default=config.default_branch())
+    parser.add_argument("--workers", type=int, default=config.DEFAULT_WORKERS)
+    parser.add_argument(
+        "--deep",
+        action="store_true",
+        help="Run deep dataset health checks (empty files, UTF-8, JSON/JSONL integrity, large files)",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
     args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    # Validate repo_id and path_in_repo before reading any credentials.
+    if args.repo_id:
+        paths.normalize_repo_id(args.repo_id)
+    if args.path_in_repo is not None:
+        paths.normalize_repo_path(args.path_in_repo)
 
     files = _collect_files(args.path, args.path_in_repo)
+    local_findings = inspector.inspect_local_files(files, deep=args.deep)
     findings: list[str] = []
-    for local_path, repo_path in files:
-        with local_path.open("rb") as handle:
-            head = handle.read(512)
-        if lfs.is_lfs_pointer(head.decode("utf-8", errors="replace")):
-            findings.append(f"local file looks like a Git LFS pointer: {repo_path}")
+    warnings: list[str] = []
+    for item in local_findings:
+        if item.severity == "warning":
+            warnings.append(item.message)
+        else:
+            findings.append(item.message)
     reporters.line(f"CHECK_LOCAL\t{len(files)} file(s)")
 
     if args.repo_id:
         token = config.token_from_env()
+        branch = args.branch or config.DEFAULT_BRANCH
+        workers = max(1, args.workers)
         extensions = snapshot.upload_extensions(files, args.extensions)
-        info = client.get_contents(args.repo_id, ".gitattributes", token)
+
+        info = (
+            client.get_contents(args.repo_id, ".gitattributes", token)
+            if branch == config.DEFAULT_BRANCH
+            else client.get_contents(args.repo_id, ".gitattributes", token, branch=branch)
+        )
         text = client.decode_inline_content(info if isinstance(info, dict) else None)
         for line in text.splitlines():
-            for extension in extensions:
-                if line.startswith(f"*{extension} ") and "filter=lfs" in line:
-                    findings.append(f"remote .gitattributes keeps an LFS rule: {line.strip()}")
-        for _local_path, repo_path in files:
-            current = client.get_contents(args.repo_id, repo_path, token)
+            if lfs.line_matches_lfs_extensions(line, extensions):
+                findings.append(f"remote .gitattributes keeps an LFS rule: {line.strip()}")
+
+        def _check_one(repo_path: str) -> object:
+            if branch == config.DEFAULT_BRANCH:
+                return client.get_contents(args.repo_id, repo_path, token)
+            return client.get_contents(args.repo_id, repo_path, token, branch=branch)
+
+        repo_paths = [repo_path for _lp, repo_path in files]
+        if workers > 1 and len(repo_paths) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(repo_paths))) as pool:
+                remotes = list(pool.map(_check_one, repo_paths))
+        else:
+            remotes = [_check_one(rp) for rp in repo_paths]
+
+        for repo_path, current in zip(repo_paths, remotes):
             if current is not None:
                 sha = current.get("sha") if isinstance(current, dict) else None
                 findings.append(f"remote target already exists: {repo_path} (sha={sha})")
 
+    for warning in warnings:
+        reporters.line(f"CHECK_WARNING\t{warning}")
     for finding in findings:
         reporters.line(f"CHECK_FINDING\t{finding}")
     if findings:
@@ -503,19 +674,136 @@ def _cmd_verify(rest: list[str]) -> None:
     parser.add_argument("--repo-id", required=True)
     parser.add_argument("--path-in-repo")
     parser.add_argument("--extensions")
+    parser.add_argument("--branch", default=config.default_branch())
+    parser.add_argument("--workers", type=int, default=config.DEFAULT_WORKERS)
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
     args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    paths.normalize_repo_id(args.repo_id)
+    if args.path_in_repo is not None:
+        paths.normalize_repo_path(args.path_in_repo)
 
     files = _collect_files(args.path, args.path_in_repo)
     token = config.token_from_env()
+    branch = args.branch or config.DEFAULT_BRANCH
+    workers = max(1, args.workers)
     extensions = snapshot.upload_extensions(files, args.extensions)
-    failures = 0
-    for local_path, repo_path in files:
-        if not verifier.verify_file(args.repo_id, local_path, repo_path, token):
-            failures += 1
-    if not lfs.verify_lfs_rules(args.repo_id, token, extensions):
+
+    failures = inspector.verify_files(
+        args.repo_id, files, token, branch=branch, workers=workers
+    )
+    lfs_ok = (
+        lfs.verify_lfs_rules(args.repo_id, token, extensions)
+        if branch == config.DEFAULT_BRANCH
+        else lfs.verify_lfs_rules(args.repo_id, token, extensions, branch=branch)
+    )
+    if not lfs_ok:
         failures += 1
     if failures:
         die(f"Verification failed for {failures} check(s).", error=VerificationError)
+
+
+def _cmd_sync(rest: list[str]) -> None:
+    """Terraform-style diff plan comparing local directory against remote repo."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard sync",
+        description="Compare a local directory against a remote repo and optionally apply uploads.",
+    )
+    parser.add_argument("path", help="Local dataset directory to synchronize")
+    parser.add_argument("--repo-id", required=True)
+    parser.add_argument("--branch", default=config.default_branch())
+    parser.add_argument("--workers", type=int, default=config.DEFAULT_WORKERS)
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Upload ADD and UPDATE files (never deletes REMOTE_ONLY files)",
+    )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify uploaded files and .gitattributes after --apply",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    paths.normalize_repo_id(args.repo_id)
+    root = snapshot.validate_local_upload_root(Path(args.path))
+    files = snapshot.iter_files(root)
+    for _lp, repo_path in files:
+        if repo_path.rsplit("/", 1)[-1] == ".gitattributes":
+            die(
+                f"Repository configuration is not an ordinary sync target: {repo_path}.",
+                error=PreflightError,
+            )
+
+    token = config.token_from_env()
+    branch = args.branch or config.DEFAULT_BRANCH
+    workers = max(1, args.workers)
+
+    plan = inspector.build_sync_plan(
+        args.repo_id, token, files, branch=branch, workers=workers
+    )
+    summary = plan.summary()
+    reporters.line(
+        f"SYNC_PLAN\tadd={summary['add']}\tupdate={summary['update']}\t"
+        f"skip={summary['skip']}\tremote_only={summary['remote_only']}"
+    )
+    for item in plan.items:
+        reporters.line(
+            f"SYNC_{item.action.upper()}\t{item.path}\t"
+            f"local_sha={item.local_sha or '-'}\tremote_sha={item.remote_sha or '-'}"
+        )
+
+    if not args.apply:
+        reporters.line("SYNC_DRY_RUN\tRe-run with --apply to upload planned additions and updates.")
+        return
+
+    local_map = {repo_path: local_path for local_path, repo_path in files}
+    actionable = [item for item in plan.items if item.action in ("add", "update")]
+    uploaded_pairs: list[tuple[Path, str]] = []
+    upload_sizes: dict[str, int] = {}
+
+    for idx, item in enumerate(actionable, start=1):
+        local_path = local_map[item.path]
+        data = local_path.read_bytes()
+        upload_sizes[item.path] = len(data)
+        reporters.progress(idx, len(actionable), f"Syncing {item.path} ({len(data)} bytes)")
+        _write_remote_file(
+            args.repo_id,
+            item.path,
+            data,
+            token,
+            f"sync real file {item.path}",
+            authorized_remote_sha=item.remote_sha if item.action == "update" else None,
+            branch=branch,
+        )
+        reporters.line(f"UPLOADED\t{item.path}\t{len(data)} bytes")
+        uploaded_pairs.append((local_path, item.path))
+
+    if args.verify and uploaded_pairs:
+        extensions = snapshot.upload_extensions(uploaded_pairs, None)
+        failures = inspector.verify_files(
+            args.repo_id,
+            uploaded_pairs,
+            token,
+            expected_sizes=upload_sizes,
+            branch=branch,
+            workers=workers,
+        )
+        lfs_ok = (
+            lfs.verify_lfs_rules(args.repo_id, token, extensions)
+            if branch == config.DEFAULT_BRANCH
+            else lfs.verify_lfs_rules(args.repo_id, token, extensions, branch=branch)
+        )
+        if not lfs_ok:
+            failures += 1
+        if failures:
+            die(f"Verification failed for {failures} check(s).", error=VerificationError)
 
 
 def _cmd_clean(rest: list[str]) -> None:
@@ -535,21 +823,30 @@ def _cmd_clean(rest: list[str]) -> None:
         "--apply", action="store_true", help="Execute deletions; default only validates"
     )
     parser.add_argument("--local-dir", help="Required to preview --backslash candidates")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
     args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    # Validate inputs before accessing credentials.
+    paths.normalize_repo_id(args.repo_id)
+    if args.prefix is not None:
+        paths.normalize_repo_prefix(args.prefix)
+
+    manifest = Path(args.manifest)
+    if args.apply and not args.manifest_sha256:
+        die("--apply requires --manifest-sha256.", error=UsageError)
+    if not args.apply and manifest.exists() and not args.manifest_sha256:
+        die("Validating an existing manifest requires --manifest-sha256.", error=UsageError)
 
     token = config.token_from_env()
-    manifest = Path(args.manifest)
 
     if args.prefix:
         if args.apply:
-            if not args.manifest_sha256:
-                die("--apply requires --manifest-sha256.", error=UsageError)
             cleanup.confirm_delete_prefix_manifest(
                 args.repo_id, token, args.prefix, manifest, args.manifest_sha256, dry_run=False
             )
         elif manifest.exists():
-            if not args.manifest_sha256:
-                die("Validating an existing manifest requires --manifest-sha256.", error=UsageError)
             cleanup.confirm_delete_prefix_manifest(
                 args.repo_id, token, args.prefix, manifest, args.manifest_sha256, dry_run=True
             )
@@ -558,14 +855,10 @@ def _cmd_clean(rest: list[str]) -> None:
         return
 
     if args.apply:
-        if not args.manifest_sha256:
-            die("--apply requires --manifest-sha256.", error=UsageError)
         cleanup.confirm_backslash_manifest(
             args.repo_id, token, manifest, args.manifest_sha256, dry_run=False
         )
     elif manifest.exists():
-        if not args.manifest_sha256:
-            die("Validating an existing manifest requires --manifest-sha256.", error=UsageError)
         cleanup.confirm_backslash_manifest(
             args.repo_id, token, manifest, args.manifest_sha256, dry_run=True
         )
@@ -577,11 +870,55 @@ def _cmd_clean(rest: list[str]) -> None:
         cleanup.preview_backslash_paths(args.repo_id, token, root, files, manifest)
 
 
+def _cmd_init_card(rest: list[str]) -> None:
+    """Generate a Dataset Card README.md from a local dataset directory."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard init-card",
+        description="Scan a local dataset directory and generate a structured Dataset Card README.md.",
+    )
+    parser.add_argument("path", help="Local dataset directory to scan")
+    parser.add_argument("--repo-id", help="Optional AI Studio repo_id to embed in the card")
+    parser.add_argument("--name", help="Dataset display name (defaults to repo or folder name)")
+    parser.add_argument(
+        "--output",
+        help="Write the generated README to this file path (prints to stdout if omitted)",
+    )
+    parser.add_argument(
+        "--force", action="store_true", help="Allow overwriting an existing --output file"
+    )
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    card = inspector.generate_dataset_card(
+        Path(args.path), repo_id=args.repo_id, name=args.name
+    )
+    if args.output:
+        out_path = Path(args.output).resolve()
+        if out_path.exists() and not args.force:
+            die(
+                f"Refusing to overwrite existing file: {out_path}. Pass --force to replace it.",
+                error=PreflightError,
+            )
+        out_path.write_text(card, encoding="utf-8")
+        reporters.line(f"CARD_WRITTEN\t{out_path}\t{len(card.encode('utf-8'))} bytes")
+    else:
+        if reporters.json_mode():
+            reporters.line(f"CARD_GENERATED\tbytes={len(card.encode('utf-8'))}")
+        else:
+            print(card, end="")
+
+
 def _cmd_doctor(rest: list[str]) -> None:
     """Environment self-check: interpreter, dependency, token and endpoint."""
 
     parser = argparse.ArgumentParser(prog="aistudio-guard doctor")
-    parser.parse_args(rest)
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
 
     reporters.line(f"DOCTOR\tpython\t{sys.version.split()[0]}")
     reporters.line(f"DOCTOR\trequests\t{client.requests.__version__}")
@@ -594,6 +931,11 @@ def _cmd_doctor(rest: list[str]) -> None:
     except Exception as exc:  # noqa: BLE001 - doctor reports any transport failure
         die(f"Cannot reach {client.GIT_BASE_URL}: {exc}", error=RemoteError)
     reporters.line(f"DOCTOR\tendpoint\tHTTP {response.status_code}")
+    if response.status_code >= 500:
+        die(
+            f"Endpoint {client.GIT_BASE_URL} returned server error HTTP {response.status_code}.",
+            error=RemoteError,
+        )
     reporters.line("DOCTOR_OK\tall checks passed")
 
 
@@ -602,7 +944,9 @@ def _dispatch(name: str, rest: list[str]) -> None:
         "check": _cmd_check,
         "upload": _cmd_upload,
         "verify": _cmd_verify,
+        "sync": _cmd_sync,
         "clean": _cmd_clean,
+        "init-card": _cmd_init_card,
         "doctor": _cmd_doctor,
     }
     handlers[name](rest)
@@ -612,14 +956,20 @@ def main(argv: list[str] | None = None) -> None:
     """Entry point: dispatch a subcommand or the legacy flag interface."""
 
     raw = list(sys.argv[1:] if argv is None else argv)
-    json_mode = "--json" in raw
-    if json_mode:
-        raw = [item for item in raw if item != "--json"]
+    # Extract leading global --json before subcommand/version/help dispatch.
+    json_mode = False
+    while raw and raw[0] == "--json":
+        json_mode = True
+        raw.pop(0)
     reporters.set_json_mode(json_mode)
 
     if raw and raw[0] in ("--version", "-V"):
         reporters.line(f"aistudio-dataset-guard {__version__}")
         _emit_report(0)
+        return
+
+    if raw and raw[0] in ("-h", "--help"):
+        print(TOP_LEVEL_HELP, end="")
         return
 
     code = 0
@@ -629,20 +979,24 @@ def main(argv: list[str] | None = None) -> None:
         if raw and raw[0] in SUBCOMMANDS:
             _dispatch(raw[0], raw[1:])
         elif not raw:
-            _build_legacy_parser().print_help(sys.stderr)
+            print(TOP_LEVEL_HELP, file=sys.stderr, end="")
             message = "no arguments provided"
             reporters.error(message)
             code = UsageError.exit_code
             category = UsageError.category
         else:
-            _run_legacy(_build_legacy_parser().parse_args(raw))
+            parsed = _build_legacy_parser().parse_args(raw)
+            if parsed.json:
+                reporters.set_json_mode(True)
+            _run_legacy(parsed)
     except GuardError as exc:
         code = exc.exit_code
         category = exc.category
         message = str(exc)
     except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else UsageError.exit_code
-        _emit_report(code, UsageError.category, "invalid arguments")
+        exit_code = exc.code if isinstance(exc.code, int) else UsageError.exit_code
+        if exit_code != 0:
+            _emit_report(exit_code, UsageError.category, "invalid arguments")
         raise
     _emit_report(code, category, message)
     if code:

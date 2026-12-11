@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import sys
+import threading
 import time
 from typing import Any
 from urllib.parse import quote
@@ -14,51 +16,121 @@ except ImportError:  # pragma: no cover - dependency guard
     print("Missing dependency: requests. Install with: pip install requests", file=sys.stderr)
     raise
 
-from . import paths
+from . import config, paths
 from .exceptions import PreflightError, RemoteError, die
 
-GIT_BASE_URL = "https://git.aistudio.baidu.com"
-
-
+GIT_BASE_URL = config.default_base_url()
 UTF8_BOM = b"\xef\xbb\xbf"
-
-
-def api_url(repo_id: str, path: str) -> str:
-    repo = quote(paths.normalize_repo_id(repo_id), safe="/")
-    repo_path = quote(paths.normalize_repo_path(path), safe="/")
-    return f"{GIT_BASE_URL}/api/v1/repos/{repo}/contents/{repo_path}"
-
-
-def exact_api_url(repo_id: str, path: str) -> str:
-    """Build a URL preserving literal backslashes after strict traversal checks."""
-    repo = quote(paths.normalize_repo_id(repo_id), safe="/")
-    repo_path = quote(paths.validate_exact_repo_path(path), safe="/")
-    return f"{GIT_BASE_URL}/api/v1/repos/{repo}/contents/{repo_path}"
-
-
-def request_json(method: str, url: str, token: str, **kwargs: Any) -> dict[str, Any]:
-    headers = kwargs.pop("headers", {})
-    headers["Authorization"] = f"token {token}"
-    resp = requests.request(method, url, headers=headers, timeout=180, **kwargs)
-    if resp.status_code >= 400:
-        die(f"{method} {url} failed: HTTP {resp.status_code}: {resp.text[:500]}", error=RemoteError)
-    return resp.json()
-
 
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_GET_ATTEMPTS = 3
 BACKOFF_SECONDS = 1.0
+DEFAULT_GET_TIMEOUT = 60
+DEFAULT_WRITE_TIMEOUT = 180
+
+_ORIG_REQUESTS_GET = getattr(requests, "get", None)
+_ORIG_REQUESTS_REQUEST = getattr(requests, "request", None)
+_THREAD_LOCAL = threading.local()
 
 
-def _get_with_retry(url: str, token: str, params: dict[str, str] | None = None) -> Any:
+def _get_session() -> Any | None:
+    """Return a thread-local requests.Session for TLS/keep-alive reuse."""
+
+    session_cls = getattr(requests, "Session", None)
+    if session_cls is None:
+        return None
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = session_cls()
+        _THREAD_LOCAL.session = session
+    return session
+
+
+def _http_get(url: str, *, headers: dict[str, str], params: dict[str, str] | None, timeout: int) -> Any:
+    """Issue a GET via pooled Session unless ``requests.get`` is monkeypatched."""
+
+    if getattr(requests, "get", None) is _ORIG_REQUESTS_GET:
+        session = _get_session()
+        if session is not None:
+            return session.get(url, headers=headers, params=params, timeout=timeout)
+    return requests.get(url, headers=headers, params=params, timeout=timeout)
+
+
+def _http_request(method: str, url: str, *, headers: dict[str, str], timeout: int, **kwargs: Any) -> Any:
+    """Issue a request via pooled Session unless ``requests.request`` is monkeypatched."""
+
+    if getattr(requests, "request", None) is _ORIG_REQUESTS_REQUEST:
+        session = _get_session()
+        if session is not None:
+            return session.request(method, url, headers=headers, timeout=timeout, **kwargs)
+    return requests.request(method, url, headers=headers, timeout=timeout, **kwargs)
+
+
+def git_blob_sha(data: bytes) -> str:
+    """Compute the exact Git blob SHA-1 digest used by Git contents APIs."""
+
+    header = f"blob {len(data)}\0".encode("ascii")
+    return hashlib.sha1(header + data).hexdigest()
+
+
+def _resolve_base_url(base_url: str | None = None) -> str:
+    if base_url:
+        return base_url.rstrip("/")
+    return GIT_BASE_URL.rstrip("/")
+
+
+def api_url(repo_id: str, path: str, *, base_url: str | None = None) -> str:
+    repo = quote(paths.normalize_repo_id(repo_id), safe="/")
+    repo_path = quote(paths.normalize_repo_path(path), safe="/")
+    return f"{_resolve_base_url(base_url)}/api/v1/repos/{repo}/contents/{repo_path}"
+
+
+def exact_api_url(repo_id: str, path: str, *, base_url: str | None = None) -> str:
+    """Build a URL preserving literal backslashes after strict traversal checks."""
+    repo = quote(paths.normalize_repo_id(repo_id), safe="/")
+    repo_path = quote(paths.validate_exact_repo_path(path), safe="/")
+    return f"{_resolve_base_url(base_url)}/api/v1/repos/{repo}/contents/{repo_path}"
+
+
+def request_json(
+    method: str,
+    url: str,
+    token: str,
+    *,
+    timeout: int = DEFAULT_WRITE_TIMEOUT,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    headers = dict(kwargs.pop("headers", {}))
+    headers["Authorization"] = f"token {token}"
+    req_exc = getattr(requests, "RequestException", OSError)
+    try:
+        resp = _http_request(method, url, headers=headers, timeout=timeout, **kwargs)
+    except req_exc as exc:
+        die(f"{method} {url} failed: {exc}", error=RemoteError)
+    if resp.status_code >= 400:
+        die(f"{method} {url} failed: HTTP {resp.status_code}: {resp.text[:500]}", error=RemoteError)
+    try:
+        return resp.json()
+    except ValueError as exc:
+        die(f"{method} {url} returned invalid JSON: {exc}", error=RemoteError)
+
+
+def _get_with_retry(
+    url: str,
+    token: str,
+    params: dict[str, str] | None = None,
+    *,
+    timeout: int = DEFAULT_GET_TIMEOUT,
+) -> Any:
     """GET with bounded retries; only idempotent reads are retried."""
 
     headers = {"Authorization": f"token {token}"}
+    req_exc = getattr(requests, "RequestException", OSError)
     last_error = "unknown failure"
     for attempt in range(1, MAX_GET_ATTEMPTS + 1):
         try:
-            resp = requests.get(url, headers=headers, params=params, timeout=60)
-        except requests.RequestException as exc:
+            resp = _http_get(url, headers=headers, params=params, timeout=timeout)
+        except req_exc as exc:
             last_error = f"request error: {exc}"
             if attempt == MAX_GET_ATTEMPTS:
                 die(f"GET {url} failed after {attempt} attempt(s): {exc}", error=RemoteError)
@@ -71,20 +143,35 @@ def _get_with_retry(url: str, token: str, params: dict[str, str] | None = None) 
 
 
 def get_contents(
-    repo_id: str, path: str, token: str
+    repo_id: str,
+    path: str,
+    token: str,
+    *,
+    branch: str = config.DEFAULT_BRANCH,
+    base_url: str | None = None,
 ) -> dict[str, Any] | list[dict[str, Any]] | None:
-    url = api_url(repo_id, path)
-    resp = _get_with_retry(url, token, params={"ref": "master"})
+    url = api_url(repo_id, path, base_url=base_url)
+    resp = _get_with_retry(url, token, params={"ref": branch})
     if resp.status_code == 404:
         return None
     if resp.status_code >= 400:
         die(f"GET {path} failed: HTTP {resp.status_code}: {resp.text[:500]}", error=RemoteError)
-    return resp.json()
+    try:
+        return resp.json()
+    except ValueError as exc:
+        die(f"GET {path} returned invalid JSON: {exc}", error=RemoteError)
 
 
-def get_exact_contents(repo_id: str, path: str, token: str) -> dict[str, Any] | None:
-    url = exact_api_url(repo_id, path)
-    resp = _get_with_retry(url, token, params={"ref": "master"})
+def get_exact_contents(
+    repo_id: str,
+    path: str,
+    token: str,
+    *,
+    branch: str = config.DEFAULT_BRANCH,
+    base_url: str | None = None,
+) -> dict[str, Any] | None:
+    url = exact_api_url(repo_id, path, base_url=base_url)
+    resp = _get_with_retry(url, token, params={"ref": branch})
     if resp.status_code == 404:
         return None
     if resp.status_code >= 400:
@@ -92,15 +179,35 @@ def get_exact_contents(repo_id: str, path: str, token: str) -> dict[str, Any] | 
             f"GET exact path {path} failed: HTTP {resp.status_code}: {resp.text[:500]}",
             error=RemoteError,
         )
-    return resp.json()
+    try:
+        return resp.json()
+    except ValueError as exc:
+        die(f"GET exact path {path} returned invalid JSON: {exc}", error=RemoteError)
 
 
-def list_repo_files(repo_id: str, token: str, path: str = "") -> list[str]:
-    return [entry["path"] for entry in list_repo_file_entries(repo_id, token, path)]
+def list_repo_files(
+    repo_id: str,
+    token: str,
+    path: str = "",
+    *,
+    branch: str = config.DEFAULT_BRANCH,
+    base_url: str | None = None,
+) -> list[str]:
+    return [
+        entry["path"]
+        for entry in list_repo_file_entries(repo_id, token, path, branch=branch, base_url=base_url)
+    ]
 
 
-def list_repo_file_entries(repo_id: str, token: str, path: str = "") -> list[dict[str, str]]:
-    info = get_contents(repo_id, path, token)
+def list_repo_file_entries(
+    repo_id: str,
+    token: str,
+    path: str = "",
+    *,
+    branch: str = config.DEFAULT_BRANCH,
+    base_url: str | None = None,
+) -> list[dict[str, str]]:
+    info = get_contents(repo_id, path, token, branch=branch, base_url=base_url)
     if not info:
         return []
     items = info if isinstance(info, list) else [info]
@@ -110,7 +217,9 @@ def list_repo_file_entries(repo_id: str, token: str, path: str = "") -> list[dic
         if not item_path:
             continue
         if item.get("type") == "dir":
-            result.extend(list_repo_file_entries(repo_id, token, item_path))
+            result.extend(
+                list_repo_file_entries(repo_id, token, item_path, branch=branch, base_url=base_url)
+            )
             continue
         sha = item.get("sha")
         if not isinstance(sha, str) or not sha.strip():
@@ -160,9 +269,12 @@ def write_file(
     token: str,
     message: str,
     authorized_remote_sha: str | None = None,
+    *,
+    branch: str = config.DEFAULT_BRANCH,
+    base_url: str | None = None,
 ) -> None:
     payload: dict[str, Any] = {
-        "branch": "master",
+        "branch": branch,
         "message": message,
         "content": base64.b64encode(data).decode("ascii"),
     }
@@ -170,22 +282,40 @@ def write_file(
     if authorized_remote_sha is not None:
         payload["sha"] = authorized_remote_sha
         method = "PUT"
-    request_json(method, api_url(repo_id, path), token, json=payload)
+    request_json(method, api_url(repo_id, path, base_url=base_url), token, json=payload)
 
 
-def delete_file_at_sha(repo_id: str, path: str, sha: str, token: str, message: str) -> None:
+def delete_file_at_sha(
+    repo_id: str,
+    path: str,
+    sha: str,
+    token: str,
+    message: str,
+    *,
+    branch: str = config.DEFAULT_BRANCH,
+    base_url: str | None = None,
+) -> None:
     request_json(
         "DELETE",
-        api_url(repo_id, path),
+        api_url(repo_id, path, base_url=base_url),
         token,
-        json={"branch": "master", "message": message, "sha": sha},
+        json={"branch": branch, "message": message, "sha": sha},
     )
 
 
-def delete_exact_file_at_sha(repo_id: str, path: str, sha: str, token: str, message: str) -> None:
+def delete_exact_file_at_sha(
+    repo_id: str,
+    path: str,
+    sha: str,
+    token: str,
+    message: str,
+    *,
+    branch: str = config.DEFAULT_BRANCH,
+    base_url: str | None = None,
+) -> None:
     request_json(
         "DELETE",
-        exact_api_url(repo_id, path),
+        exact_api_url(repo_id, path, base_url=base_url),
         token,
-        json={"branch": "master", "message": message, "sha": sha},
+        json={"branch": branch, "message": message, "sha": sha},
     )
