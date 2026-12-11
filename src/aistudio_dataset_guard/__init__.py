@@ -11,7 +11,9 @@ from .exceptions import (
     UsageError,
     VerificationError,
 )
+from .ignore import ProjectConfig, load_project_config
 from .models import HealthFinding, Report, SyncItem, SyncPlan
+from .receipt import build_receipt, verify_against_lock
 from .sdk import GuardClient
 
 __version__ = "0.1.0"
@@ -22,6 +24,7 @@ __all__ = [
     "HealthFinding",
     "ManifestAuthError",
     "PreflightError",
+    "ProjectConfig",
     "RemoteError",
     "Report",
     "SnapshotDriftError",
@@ -30,4 +33,7 @@ __all__ = [
     "UsageError",
     "VerificationError",
     "__version__",
+    "build_receipt",
+    "load_project_config",
+    "verify_against_lock",
 ]

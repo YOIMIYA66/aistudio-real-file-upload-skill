@@ -1,0 +1,135 @@
+"""Cryptographic dataset lockfiles and verifiable upload receipts."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+from . import client, paths
+from .exceptions import ManifestAuthError, UsageError, die
+
+LOCKFILE_SCHEMA = 1
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def build_receipt(
+    files: list[tuple[Path, str]],
+    *,
+    repo_id: str | None = None,
+    branch: str = "master",
+    tool_version: str = "0.1.0",
+    statuses: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic cryptographic receipt/lockfile for ``files``."""
+
+    entries: list[dict[str, Any]] = []
+    total_bytes = 0
+    for local_path, repo_path in sorted(files, key=lambda item: item[1]):
+        data = local_path.read_bytes()
+        size = len(data)
+        total_bytes += size
+        entry: dict[str, Any] = {
+            "path": repo_path,
+            "size": size,
+            "sha256": _sha256_bytes(data),
+            "gitBlobSha": client.git_blob_sha(data),
+        }
+        if statuses and repo_path in statuses:
+            entry["status"] = statuses[repo_path]
+        entries.append(entry)
+
+    payload: dict[str, Any] = {
+        "schemaVersion": LOCKFILE_SCHEMA,
+        "tool": "aistudio-dataset-guard",
+        "toolVersion": tool_version,
+        "generatedAt": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "repoId": paths.normalize_repo_id(repo_id) if repo_id else None,
+        "branch": branch,
+        "fileCount": len(entries),
+        "totalBytes": total_bytes,
+        "files": entries,
+    }
+    return payload
+
+
+def write_receipt(output_path: Path, receipt: dict[str, Any], *, force: bool = True) -> tuple[Path, str]:
+    """Write receipt JSON to ``output_path`` and return ``(resolved_path, sha256_digest)``."""
+
+    resolved = output_path.resolve()
+    if not resolved.parent.is_dir():
+        die(f"Receipt parent directory not found: {resolved.parent}", error=UsageError)
+    if resolved.exists() and not force:
+        die(
+            f"Refusing to overwrite existing lockfile: {resolved}. Pass --force to replace it.",
+            error=UsageError,
+        )
+    raw = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    resolved.write_bytes(raw)
+    return resolved, _sha256_bytes(raw)
+
+
+def load_receipt(lock_path: Path) -> dict[str, Any]:
+    """Load and validate a lockfile/receipt JSON document."""
+
+    resolved = lock_path.resolve()
+    if not resolved.is_file():
+        die(f"Lockfile not found: {resolved}", error=UsageError)
+    try:
+        payload = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        die(f"Unable to parse lockfile {resolved}: {exc}", error=ManifestAuthError)
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schemaVersion") != LOCKFILE_SCHEMA
+        or not isinstance(payload.get("files"), list)
+    ):
+        die(f"Unsupported or malformed lockfile: {resolved}", error=ManifestAuthError)
+    return payload
+
+
+def verify_against_lock(
+    files: list[tuple[Path, str]],
+    lock_payload: dict[str, Any],
+    *,
+    lock_file_path: Path | None = None,
+) -> list[dict[str, str]]:
+    """Compare local ``files`` against ``lock_payload`` and return a list of drift dicts."""
+
+    expected: dict[str, dict[str, Any]] = {
+        entry["path"]: entry for entry in lock_payload["files"] if isinstance(entry, dict) and "path" in entry
+    }
+    resolved_lock = lock_file_path.resolve() if lock_file_path is not None else None
+    actual_map = {
+        repo_path: local_path
+        for local_path, repo_path in files
+        if resolved_lock is None or local_path.resolve() != resolved_lock
+    }
+    drifts: list[dict[str, str]] = []
+
+    for repo_path in sorted(expected):
+        entry = expected[repo_path]
+        if repo_path not in actual_map:
+            drifts.append({"path": repo_path, "kind": "missing", "detail": "file missing locally"})
+            continue
+        data = actual_map[repo_path].read_bytes()
+        actual_sha256 = _sha256_bytes(data)
+        if actual_sha256 != entry.get("sha256"):
+            drifts.append(
+                {
+                    "path": repo_path,
+                    "kind": "modified",
+                    "detail": f"sha256 expected={entry.get('sha256')} actual={actual_sha256}",
+                }
+            )
+
+    for repo_path in sorted(actual_map):
+        if repo_path not in expected:
+            drifts.append({"path": repo_path, "kind": "extra", "detail": "untracked local file"})
+
+    return drifts

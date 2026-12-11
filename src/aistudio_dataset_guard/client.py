@@ -25,6 +25,7 @@ UTF8_BOM = b"\xef\xbb\xbf"
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_GET_ATTEMPTS = 3
 BACKOFF_SECONDS = 1.0
+MAX_RETRY_AFTER_SECONDS = 30.0
 DEFAULT_GET_TIMEOUT = 60
 DEFAULT_WRITE_TIMEOUT = 180
 
@@ -71,6 +72,41 @@ def git_blob_sha(data: bytes) -> str:
 
     header = f"blob {len(data)}\0".encode("ascii")
     return hashlib.sha1(header + data).hexdigest()
+
+
+def _parse_retry_after(resp: Any) -> float | None:
+    """Parse numeric HTTP Retry-After header, capped to MAX_RETRY_AFTER_SECONDS."""
+
+    headers = getattr(resp, "headers", None)
+    if not headers or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except ValueError:
+        return None
+    if seconds < 0:
+        return None
+    return min(seconds, MAX_RETRY_AFTER_SECONDS)
+
+
+def git_blob_sha_file(file_path: Any, chunk_size: int = 1024 * 1024) -> str:
+    """Stream-compute Git blob SHA-1 for large files without loading all bytes into RAM."""
+
+    from pathlib import Path
+
+    path = Path(file_path)
+    size = path.stat().st_size
+    digest = hashlib.sha1(f"blob {size}\0".encode("ascii"))
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _resolve_base_url(base_url: str | None = None) -> str:
@@ -138,6 +174,10 @@ def _get_with_retry(
             if resp.status_code not in RETRY_STATUSES or attempt == MAX_GET_ATTEMPTS:
                 return resp
             last_error = f"HTTP {resp.status_code}"
+            retry_after = _parse_retry_after(resp)
+            if retry_after is not None:
+                time.sleep(retry_after)
+                continue
         time.sleep(BACKOFF_SECONDS * (2 ** (attempt - 1)))
     die(f"GET {url} failed after {MAX_GET_ATTEMPTS} attempt(s): {last_error}", error=RemoteError)
 

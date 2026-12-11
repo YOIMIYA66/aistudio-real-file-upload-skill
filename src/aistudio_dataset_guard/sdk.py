@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
-from . import client, config, inspector, lfs, models, paths, reporters, snapshot
+from . import client, config, ignore, inspector, lfs, models, paths, receipt, reporters, snapshot
 from .exceptions import PreflightError, UsageError, VerificationError, die
 
 
@@ -13,18 +14,25 @@ class GuardClient:
 
     def __init__(
         self,
-        repo_id: str,
+        repo_id: str | None = None,
         token: str | None = None,
         *,
         branch: str | None = None,
-        workers: int = config.DEFAULT_WORKERS,
+        workers: int | None = None,
+        exclude: list[str] | None = None,
+        config_dir: str | Path | None = None,
     ) -> None:
-        self.repo_id = paths.normalize_repo_id(repo_id)
+        proj = ignore.load_project_config(Path(config_dir) if config_dir else None)
+        resolved_repo = repo_id or proj.repo_id
+        if not resolved_repo:
+            die("repo_id is required (pass it directly or set repo_id in .aistudio-guard.toml).", error=UsageError)
+        self.repo_id = paths.normalize_repo_id(resolved_repo)
         self._explicit_token = token.strip() if token else None
         if self._explicit_token:
             reporters.register_secret(self._explicit_token)
-        self.branch = branch or config.default_branch()
-        self.workers = max(1, workers)
+        self.branch = branch or proj.branch or config.default_branch()
+        self.workers = max(1, workers or proj.workers or config.DEFAULT_WORKERS)
+        self.exclude = list(proj.ignore) + list(exclude or [])
 
     def _token(self) -> str:
         return self._explicit_token or config.token_from_env()
@@ -34,12 +42,25 @@ class GuardClient:
     ) -> list[tuple[Path, str]]:
         candidate = Path(path)
         if candidate.exists() and not candidate.is_symlink() and candidate.is_dir():
-            return snapshot.iter_files(candidate)
+            root = snapshot.validate_local_upload_root(candidate)
+            files = snapshot.iter_files(root)
+            patterns = self.exclude + ignore.load_guardignore(root)
+            kept, _ignored = ignore.filter_files(files, patterns)
+            return kept
         local = snapshot.validate_local_upload_file(candidate)
         target = paths.normalize_repo_path(path_in_repo or local.name)
         if not target:
             die("Upload target path cannot be empty.", error=UsageError)
         return [(local, target)]
+
+    def ls(self, prefix: str = "") -> list[dict[str, str]]:
+        """List remote repository files and their Git blob SHAs."""
+
+        normalized = paths.normalize_repo_prefix(prefix) if prefix else ""
+        token = self._token()
+        if self.branch == config.DEFAULT_BRANCH:
+            return client.list_repo_file_entries(self.repo_id, token, normalized)
+        return client.list_repo_file_entries(self.repo_id, token, normalized, branch=self.branch)
 
     def check(
         self,
@@ -96,7 +117,7 @@ class GuardClient:
     def plan_sync(self, local_dir: str | Path) -> models.SyncPlan:
         """Compute a Terraform-style sync plan comparing ``local_dir`` against remote."""
 
-        files = snapshot.iter_files(Path(local_dir))
+        files = self._collect(local_dir)
         return inspector.build_sync_plan(
             self.repo_id,
             self._token(),
@@ -135,6 +156,7 @@ class GuardClient:
         skip_unchanged: bool = False,
         verify_after: bool = True,
         dry_run: bool = False,
+        receipt_path: str | Path | None = None,
     ) -> list[str]:
         """Preflight, snapshot, upload, and optionally verify files. Returns uploaded paths."""
 
@@ -159,6 +181,11 @@ class GuardClient:
 
         uploaded: list[str] = []
         sizes: dict[str, int] = {}
+        statuses: dict[str, str] = {
+            repo_path: "skipped"
+            for _lp, repo_path in files
+            if authorized[repo_path] == inspector.SKIP_UNCHANGED_MARKER
+        }
         for local_path, repo_path in to_upload:
             data = local_path.read_bytes()
             sizes[repo_path] = len(data)
@@ -182,6 +209,7 @@ class GuardClient:
                     branch=self.branch,
                 )
             uploaded.append(repo_path)
+            statuses[repo_path] = "uploaded"
 
         if verify_after and to_upload:
             exts = snapshot.upload_extensions(to_upload, None)
@@ -197,7 +225,27 @@ class GuardClient:
                 failures += 1
             if failures:
                 die(f"Verification failed for {failures} check(s).", error=VerificationError)
+
+        if receipt_path is not None:
+            payload = receipt.build_receipt(
+                files, repo_id=self.repo_id, branch=self.branch, statuses=statuses
+            )
+            receipt.write_receipt(Path(receipt_path), payload, force=True)
         return uploaded
+
+    def write_lock(self, local_dir: str | Path, output_path: str | Path, *, force: bool = False) -> tuple[Path, str]:
+        """Generate a cryptographic dataset.lock.json for ``local_dir``."""
+
+        files = self._collect(local_dir)
+        payload = receipt.build_receipt(files, repo_id=self.repo_id, branch=self.branch)
+        return receipt.write_receipt(Path(output_path), payload, force=force)
+
+    def verify_lock(self, local_dir: str | Path, lock_path: str | Path) -> list[dict[str, Any]]:
+        """Compare ``local_dir`` against ``lock_path`` and return any drift entries."""
+
+        files = self._collect(local_dir)
+        payload = receipt.load_receipt(Path(lock_path))
+        return receipt.verify_against_lock(files, payload, lock_file_path=Path(lock_path))
 
     def generate_card(self, local_dir: str | Path, *, name: str | None = None) -> str:
         """Render a Markdown Dataset Card for ``local_dir``."""
