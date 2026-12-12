@@ -340,8 +340,7 @@ class GuardClient:
         statuses: dict[str, str] = {}
         local_digests: dict[str, str] = {}
         for local_path, repo_path in files:
-            data = local_path.read_bytes()
-            digest = receipt.sha256_bytes(data)
+            digest = receipt.sha256_file(local_path)
             local_digests[repo_path] = digest
             if (
                 resume
@@ -380,8 +379,10 @@ class GuardClient:
         effective_upload_workers = max(1, upload_workers or self.upload_workers or 1)
         uploaded: list[str] = []
         sizes: dict[str, int] = {}
+        offsets: dict[str, int] = {}
         with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snap_buf:
             for local_path, repo_path in to_upload:
+                offsets[repo_path] = snap_buf.tell()
                 raw = local_path.read_bytes()
                 snap_buf.write(raw)
                 sizes[repo_path] = len(raw)
@@ -412,13 +413,17 @@ class GuardClient:
 
             if effective_upload_workers > 1 and len(to_upload) > 1:
                 items = [
-                    (repo_path, snap_buf.read(sizes[repo_path]))
+                    (repo_path, offsets[repo_path], sizes[repo_path])
                     for _lp, repo_path in to_upload
                 ]
+                buf_lock = threading.Lock()
                 lock = threading.Lock()
 
-                def _worker(item: tuple[str, bytes]) -> None:
-                    rp, payload_bytes = item
+                def _worker(item: tuple[str, int, int]) -> None:
+                    rp, offset, size = item
+                    with buf_lock:
+                        snap_buf.seek(offset)
+                        payload_bytes = snap_buf.read(size)
                     try:
                         _send_one(rp, payload_bytes)
                     except Exception as exc:

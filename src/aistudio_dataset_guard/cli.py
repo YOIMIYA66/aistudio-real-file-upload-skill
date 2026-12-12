@@ -473,7 +473,7 @@ def _run_legacy(args: argparse.Namespace) -> None:
     resumed_skipped: set[str] = set()
     if upload_state is not None:
         for lp, rp in files:
-            digest = receipt.sha256_bytes(lp.read_bytes())
+            digest = receipt.sha256_file(lp)
             local_sha256_map[rp] = digest
             if resume and receipt.is_completed_in_state(upload_state, rp, digest):
                 resumed_skipped.add(rp)
@@ -519,9 +519,11 @@ def _run_legacy(args: argparse.Namespace) -> None:
     extensions = local_sources.upload_extensions(active_files, args.extensions)
 
     upload_sizes: dict[str, int] = {}
+    upload_offsets: dict[str, int] = {}
     with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snapshot_buf:
         if not args.dry_run:
             for local_path, repo_path in active_files:
+                upload_offsets[repo_path] = snapshot_buf.tell()
                 data = local_path.read_bytes()
                 if len(data) > config.LARGE_FILE_WARN_BYTES:
                     reporters.note(
@@ -572,15 +574,19 @@ def _run_legacy(args: argparse.Namespace) -> None:
 
         if upload_workers > 1 and total > 1:
             upload_items = [
-                (repo_path, snapshot_buf.read(upload_sizes[repo_path]))
+                (repo_path, upload_offsets[repo_path], upload_sizes[repo_path])
                 for _local_path, repo_path in active_files
             ]
+            buf_lock = threading.Lock()
             state_lock = threading.Lock()
             completed_count = 0
 
-            def _upload_one(item: tuple[str, bytes]) -> None:
+            def _upload_one(item: tuple[str, int, int]) -> None:
                 nonlocal bytes_uploaded, completed_count
-                repo_path, data = item
+                repo_path, offset, size = item
+                with buf_lock:
+                    snapshot_buf.seek(offset)
+                    data = snapshot_buf.read(size)
                 try:
                     _write_remote_file(
                         args.repo_id,

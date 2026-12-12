@@ -20,8 +20,10 @@ from .pipeline import compute_readiness_audit, render_audit_html, run_local_pipe
 from .profiler import profile_dataset, render_stats_markdown
 from .receipt import (
     build_receipt,
+    dual_hash_file,
     load_upload_state,
     save_upload_state,
+    sha256_file,
     verify_against_lock,
     verify_remote_against_lock,
 )
@@ -48,6 +50,8 @@ __all__ = [
     "VerificationError",
     "__version__",
     "build_receipt",
+    "dual_hash_file",
+    "sha256_file",
     "build_sarif_report",
     "compute_readiness_audit",
     "convert_dataset_file",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,47 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def sha256_file(file_path: Path, *, chunk_size: int = 1024 * 1024) -> str:
+    """Stream-hash ``file_path`` with SHA-256 in O(1) memory."""
+
+    hasher = hashlib.sha256()
+    with file_path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def dual_hash_file(
+    file_path: Path, *, chunk_size: int = 1024 * 1024
+) -> tuple[int, str, str]:
+    """Compute ``(size, sha256_hex, git_blob_sha1_hex)`` in a single O(1)-memory pass."""
+
+    size = file_path.stat().st_size
+    sha256_h = hashlib.sha256()
+    git_h = hashlib.sha1()
+    git_h.update(f"blob {size}\0".encode("ascii"))
+    read_total = 0
+    with file_path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            read_total += len(chunk)
+            sha256_h.update(chunk)
+            git_h.update(chunk)
+    if read_total != size:
+        # Rare concurrent resize fallback: recompute exact Git blob header from actual bytes
+        return (
+            read_total,
+            sha256_h.hexdigest(),
+            client.git_blob_sha_file(file_path, chunk_size=chunk_size),
+        )
+    return size, sha256_h.hexdigest(), git_h.hexdigest()
+
+
 def _sha256_bytes(data: bytes) -> str:
     return sha256_bytes(data)
 
@@ -33,24 +75,31 @@ def build_receipt(
     branch: str = "master",
     tool_version: str | None = None,
     statuses: dict[str, str] | None = None,
+    workers: int = 1,
 ) -> dict[str, Any]:
-    """Build a deterministic cryptographic receipt/lockfile for ``files``."""
+    """Build a deterministic cryptographic receipt/lockfile using O(1)-memory streaming hashing."""
 
-    entries: list[dict[str, Any]] = []
-    total_bytes = 0
-    for local_path, repo_path in sorted(files, key=lambda item: item[1]):
-        data = local_path.read_bytes()
-        size = len(data)
-        total_bytes += size
+    ordered = sorted(files, key=lambda item: item[1])
+
+    def _hash_entry(item: tuple[Path, str]) -> dict[str, Any]:
+        local_path, repo_path = item
+        size, digest_sha256, git_sha = dual_hash_file(local_path)
         entry: dict[str, Any] = {
             "path": repo_path,
             "size": size,
-            "sha256": sha256_bytes(data),
-            "gitBlobSha": client.git_blob_sha(data),
+            "sha256": digest_sha256,
+            "gitBlobSha": git_sha,
         }
         if statuses and repo_path in statuses:
             entry["status"] = statuses[repo_path]
-        entries.append(entry)
+        return entry
+
+    if workers > 1 and len(ordered) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
+            entries = list(pool.map(_hash_entry, ordered))
+    else:
+        entries = [_hash_entry(item) for item in ordered]
+    total_bytes = sum(int(entry["size"]) for entry in entries)
 
     payload: dict[str, Any] = {
         "schemaVersion": LOCKFILE_SCHEMA,
@@ -129,8 +178,19 @@ def verify_against_lock(
         if repo_path not in actual_map:
             drifts.append({"path": repo_path, "kind": "missing", "detail": "file missing locally"})
             continue
-        data = actual_map[repo_path].read_bytes()
-        actual_sha256 = sha256_bytes(data)
+        local_file = actual_map[repo_path]
+        expected_size = entry.get("size")
+        actual_size = local_file.stat().st_size
+        if isinstance(expected_size, int) and actual_size != expected_size:
+            drifts.append(
+                {
+                    "path": repo_path,
+                    "kind": "modified",
+                    "detail": f"size expected={expected_size} actual={actual_size}",
+                }
+            )
+            continue
+        actual_sha256 = sha256_file(local_file)
         if actual_sha256 != entry.get("sha256"):
             drifts.append(
                 {
