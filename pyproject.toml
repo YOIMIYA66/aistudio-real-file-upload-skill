@@ -70,7 +70,7 @@ packages = ["src/aistudio_dataset_guard"]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
 markers = [
-  "live: opt-in integration tests against live Baidu AI Studio (requires AISTUDIO_LIVE_TEST=1, AISTUDIO_TOKEN, AISTUDIO_LIVE_REPO_ID)",
+  "live: opt-in integration tests against live Baidu AI Studio (requires AISTUDIO_LIVE_TEST=1, AISTUDIO_ACCESS_TOKEN, AISTUDIO_LIVE_REPO_ID)",
 ]
 
 [tool.ruff]

@@ -50,7 +50,10 @@ First packaged release. The pre-package single script is now a full-featured PyP
   streaming `git_blob_sha_file()`, and bounded exponential backoff for idempotent GETs.
 - Transactional rollback of `.gitattributes` and hardened LFS rule matching.
 - Mandatory secret redaction across human stdout, stderr, and JSON `errors`.
-- Opt-in `@pytest.mark.live` integration test fixture (`tests/test_live_integration.py`) and bilingual documentation (`README.md` + `README_EN.md`).
+- Structured `--json` `Report.data` payloads across analytical subcommands (`audit`, `stats`, `diff`, `filter`, `pipeline`, `check`, `scan`, `split`, `pull`, `convert`, `sample`) while preserving backward-compatible `events`.
+- Policy-as-Code quality gates in `.aistudio-guard.toml` (`fail_on_warning`, `min_audit_score`, `upload_workers`), CLI subcommand typo suggestions (`difflib`), and controlled concurrent uploads (`--upload-workers`) with real-time `ETA MM:SS` progress.
+- Full `GuardClient` Python SDK parity: atomic TOCTOU snapshot isolation in `upload()` and `sync()`, concurrent remote `check()`, and thread-safe concurrent `upload(upload_workers=...)`.
+- Security policy (`SECURITY.md`), opt-in `@pytest.mark.live` integration test fixture (`tests/test_live_integration.py`), and bilingual documentation (`README.md` + `README_EN.md`).
 
 ### Changed
 

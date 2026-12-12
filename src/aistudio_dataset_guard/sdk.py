@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +39,7 @@ class GuardClient:
         *,
         branch: str | None = None,
         workers: int | None = None,
+        upload_workers: int | None = None,
         exclude: list[str] | None = None,
         config_dir: str | Path | None = None,
     ) -> None:
@@ -52,6 +56,7 @@ class GuardClient:
             reporters.register_secret(self._explicit_token)
         self.branch = branch or proj.branch or config.default_branch()
         self.workers = max(1, workers or proj.workers or config.DEFAULT_WORKERS)
+        self.upload_workers = max(1, upload_workers or proj.upload_workers or 1)
         self.exclude = list(proj.ignore) + list(exclude or [])
 
     def _token(self) -> str:
@@ -116,12 +121,19 @@ class GuardClient:
                         message=f"remote .gitattributes keeps an LFS rule: {line.strip()}",
                     )
                 )
-        for _local_path, repo_path in files:
-            current = (
-                client.get_contents(self.repo_id, repo_path, token)
-                if self.branch == config.DEFAULT_BRANCH
-                else client.get_contents(self.repo_id, repo_path, token, branch=self.branch)
-            )
+        def _probe(repo_path: str) -> object:
+            if self.branch == config.DEFAULT_BRANCH:
+                return client.get_contents(self.repo_id, repo_path, token)
+            return client.get_contents(self.repo_id, repo_path, token, branch=self.branch)
+
+        repo_paths = [repo_path for _lp, repo_path in files]
+        if self.workers > 1 and len(repo_paths) > 1:
+            with ThreadPoolExecutor(max_workers=min(self.workers, len(repo_paths))) as pool:
+                remotes = list(pool.map(_probe, repo_paths))
+        else:
+            remotes = [_probe(rp) for rp in repo_paths]
+
+        for repo_path, current in zip(repo_paths, remotes):
             if current is not None:
                 sha = current.get("sha") if isinstance(current, dict) else None
                 findings.append(
@@ -189,6 +201,93 @@ class GuardClient:
             workers=self.workers,
         )
 
+    def sync(
+        self,
+        local_dir: str | Path,
+        *,
+        apply: bool = False,
+        verify_after: bool = True,
+        receipt_path: str | Path | None = None,
+    ) -> models.SyncPlan:
+        """Plan and optionally apply incremental synchronization (never deletes remote-only files)."""
+
+        files = self._collect(local_dir)
+        for _lp, repo_path in files:
+            if repo_path.rsplit("/", 1)[-1] == ".gitattributes":
+                die(
+                    f"Repository configuration is not an ordinary sync target: {repo_path}.",
+                    error=PreflightError,
+                )
+        token = self._token()
+        plan = inspector.build_sync_plan(
+            self.repo_id, token, files, branch=self.branch, workers=self.workers
+        )
+        if not apply:
+            return plan
+
+        local_map = {repo_path: local_path for local_path, repo_path in files}
+        actionable = [item for item in plan.items if item.action in ("add", "update")]
+        uploaded_pairs: list[tuple[Path, str]] = []
+        sizes: dict[str, int] = {}
+        with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snap_buf:
+            for item in actionable:
+                raw = local_map[item.path].read_bytes()
+                snap_buf.write(raw)
+                sizes[item.path] = len(raw)
+                del raw
+            snap_buf.seek(0)
+            for item in actionable:
+                data = snap_buf.read(sizes[item.path])
+                auth_sha = item.remote_sha if item.action == "update" else None
+                if self.branch == config.DEFAULT_BRANCH:
+                    client.write_file(
+                        self.repo_id,
+                        item.path,
+                        data,
+                        token,
+                        f"sync real file {item.path}",
+                        authorized_remote_sha=auth_sha,
+                    )
+                else:
+                    client.write_file(
+                        self.repo_id,
+                        item.path,
+                        data,
+                        token,
+                        f"sync real file {item.path}",
+                        authorized_remote_sha=auth_sha,
+                        branch=self.branch,
+                    )
+                uploaded_pairs.append((local_map[item.path], item.path))
+                del data
+
+        if verify_after and uploaded_pairs:
+            exts = snapshot.upload_extensions(uploaded_pairs, None)
+            failures = inspector.verify_files(
+                self.repo_id,
+                uploaded_pairs,
+                token,
+                expected_sizes=sizes,
+                branch=self.branch,
+                workers=self.workers,
+            )
+            if not lfs.verify_lfs_rules(self.repo_id, token, exts, branch=self.branch):
+                failures += 1
+            if failures:
+                die(f"Verification failed for {failures} check(s).", error=VerificationError)
+
+        if receipt_path is not None:
+            statuses = {
+                item.path: ("uploaded" if item.action in ("add", "update") else item.action)
+                for item in plan.items
+                if item.action != "remote_only"
+            }
+            payload = receipt.build_receipt(
+                files, repo_id=self.repo_id, branch=self.branch, statuses=statuses
+            )
+            receipt.write_receipt(Path(receipt_path), payload, force=True)
+        return plan
+
     def verify(
         self,
         path: str | Path,
@@ -222,6 +321,7 @@ class GuardClient:
         receipt_path: str | Path | None = None,
         state_file: str | Path | None = None,
         resume: bool = False,
+        upload_workers: int | None = None,
     ) -> list[str]:
         """Preflight, snapshot, upload, and optionally verify files. Returns uploaded paths."""
 
@@ -277,12 +377,19 @@ class GuardClient:
         if dry_run:
             return [repo_path for _lp, repo_path in to_upload]
 
+        effective_upload_workers = max(1, upload_workers or self.upload_workers or 1)
         uploaded: list[str] = []
         sizes: dict[str, int] = {}
-        for local_path, repo_path in to_upload:
-            data = local_path.read_bytes()
-            sizes[repo_path] = len(data)
-            try:
+        with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snap_buf:
+            for local_path, repo_path in to_upload:
+                raw = local_path.read_bytes()
+                snap_buf.write(raw)
+                sizes[repo_path] = len(raw)
+                local_digests[repo_path] = receipt.sha256_bytes(raw)
+                del raw
+            snap_buf.seek(0)
+
+            def _send_one(repo_path: str, data: bytes) -> None:
                 if self.branch == config.DEFAULT_BRANCH:
                     client.write_file(
                         self.repo_id,
@@ -302,20 +409,59 @@ class GuardClient:
                         authorized_remote_sha=authorized[repo_path],
                         branch=self.branch,
                     )
-            except Exception as exc:
-                if upload_state is not None and resolved_state_path is not None:
-                    upload_state["failed"][repo_path] = str(exc)
-                    receipt.save_upload_state(resolved_state_path, upload_state)
-                raise
-            uploaded.append(repo_path)
-            statuses[repo_path] = "uploaded"
-            if upload_state is not None and resolved_state_path is not None:
-                upload_state["completed"][repo_path] = {
-                    "sha256": local_digests[repo_path],
-                    "size": len(data),
-                }
-                upload_state["failed"].pop(repo_path, None)
-                receipt.save_upload_state(resolved_state_path, upload_state)
+
+            if effective_upload_workers > 1 and len(to_upload) > 1:
+                items = [
+                    (repo_path, snap_buf.read(sizes[repo_path]))
+                    for _lp, repo_path in to_upload
+                ]
+                lock = threading.Lock()
+
+                def _worker(item: tuple[str, bytes]) -> None:
+                    rp, payload_bytes = item
+                    try:
+                        _send_one(rp, payload_bytes)
+                    except Exception as exc:
+                        with lock:
+                            if upload_state is not None and resolved_state_path is not None:
+                                upload_state["failed"][rp] = str(exc)
+                                receipt.save_upload_state(resolved_state_path, upload_state)
+                        raise
+                    with lock:
+                        uploaded.append(rp)
+                        statuses[rp] = "uploaded"
+                        if upload_state is not None and resolved_state_path is not None:
+                            upload_state["completed"][rp] = {
+                                "sha256": local_digests[rp],
+                                "size": len(payload_bytes),
+                            }
+                            upload_state["failed"].pop(rp, None)
+                            receipt.save_upload_state(resolved_state_path, upload_state)
+
+                with ThreadPoolExecutor(
+                    max_workers=min(effective_upload_workers, len(to_upload))
+                ) as pool:
+                    list(pool.map(_worker, items))
+            else:
+                for _local_path, repo_path in to_upload:
+                    data = snap_buf.read(sizes[repo_path])
+                    try:
+                        _send_one(repo_path, data)
+                    except Exception as exc:
+                        if upload_state is not None and resolved_state_path is not None:
+                            upload_state["failed"][repo_path] = str(exc)
+                            receipt.save_upload_state(resolved_state_path, upload_state)
+                        raise
+                    uploaded.append(repo_path)
+                    statuses[repo_path] = "uploaded"
+                    if upload_state is not None and resolved_state_path is not None:
+                        upload_state["completed"][repo_path] = {
+                            "sha256": local_digests[repo_path],
+                            "size": len(data),
+                        }
+                        upload_state["failed"].pop(repo_path, None)
+                        receipt.save_upload_state(resolved_state_path, upload_state)
+                    del data
 
         if verify_after and to_upload:
             exts = snapshot.upload_extensions(to_upload, None)
