@@ -32,7 +32,10 @@ aistudio-guard init ./processed --repo-id <owner>/<dataset-repo>
 
 # 1. Read-only preflight + deep dataset health check (+ SARIF 2.1.0 for GitHub Code Scanning)
 aistudio-guard check ./processed --deep --format table --sarif report.sarif --fail-on-warning
+aistudio-guard scan ./processed --redact --apply                  # detect & redact leaked keys/PII
 aistudio-guard stats ./processed --format markdown
+aistudio-guard convert ./raw.csv --output ./train.jsonl --to openai
+aistudio-guard sample ./train.jsonl --output ./train_split.jsonl --val-ratio 0.1 --seed 42
 
 # 2. Auto-fix UTF-8 BOM, CRLF endings, blank lines, and JSONL duplicates
 aistudio-guard fix ./processed --dedupe-jsonl --format table     # dry-run preview

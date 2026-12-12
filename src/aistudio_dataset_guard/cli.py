@@ -28,7 +28,9 @@ from . import (
     reporters,
     sanitizer,
     sarif,
+    security,
     snapshot,
+    transform,
     verifier,
 )
 from .exceptions import (
@@ -45,9 +47,12 @@ local_sources = snapshot
 SUBCOMMANDS = (
     "init",
     "check",
+    "scan",
     "stats",
     "fix",
     "split",
+    "convert",
+    "sample",
     "upload",
     "verify",
     "sync",
@@ -70,9 +75,12 @@ Safety-first dataset upload guard for Baidu AI Studio dataset repositories.
 commands:
   init        Scaffold .aistudio-guard.toml and .guardignore in a dataset directory
   check       Read-only preflight (LFS pointers, --deep health check, --sarif, remote conflicts)
+  scan        Scan and optionally --redact leaked API keys, tokens, emails, phones and IDs
   stats       Deep ML dataset profile (records, duplicates, token estimate, CSV null rates)
   fix         Auto-fix UTF-8 BOM, CRLF endings, blank lines and JSONL duplicates (--apply)
   split       Stream-split large JSONL/CSV/TSV files into upload-friendly shards
+  convert     Convert between JSONL, CSV, TSV, OpenAI chat JSONL and ShareGPT JSONL
+  sample      Deterministically sample or train/val split JSONL, CSV or TSV files
   upload      Preflight, snapshot, upload (--skip-unchanged / --workers / --receipt) and verify
   verify      Post-hoc concurrent audit of remote file sizes, is_lfs flags and .gitattributes
   sync        Terraform-style diff plan (ADD / UPDATE / SKIP / REMOTE_ONLY) with --apply
@@ -1624,6 +1632,122 @@ def _cmd_diff(rest: list[str]) -> None:
             )
 
 
+
+def _cmd_scan(rest: list[str]) -> None:
+    """Scan dataset files for leaked API keys, tokens, and PII, with optional redaction."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard scan",
+        description="Detect leaked secrets and PII (keys, emails, phones, CN ID cards) before upload.",
+    )
+    parser.add_argument("path", help="Local dataset directory or file to scan")
+    parser.add_argument("--redact", action="store_true", help="Preview or apply redaction of detected secrets/PII")
+    parser.add_argument("--apply", action="store_true", help="Write redacted files in-place (requires --redact)")
+    parser.add_argument("--sarif", help="Write SARIF 2.1.0 report to this path")
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--format", choices=("tab", "table"), default="tab")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+    if args.apply and not args.redact:
+        die("--apply on scan requires --redact.", error=UsageError)
+
+    proj = ignore.load_project_config(Path(args.path) if Path(args.path).exists() else None)
+    excludes = list(proj.ignore) + list(args.exclude or [])
+    files = _collect_files(args.path, None, excludes=excludes)
+    result = security.scan_dataset_files(files, redact=args.redact, apply=args.apply)
+    findings: list[models.HealthFinding] = result["findings"]
+
+    if args.sarif:
+        doc = sarif.build_sarif_report(findings, tool_version=__version__)
+        out_p = sarif.write_sarif_report(Path(args.sarif), doc)
+        reporters.line(f"SARIF_WRITTEN\t{out_p}\tresults={len(findings)}")
+
+    if args.format == "table" and not reporters.json_mode() and findings:
+        rows = [(f.severity.upper(), f.code, f.path, f.message) for f in findings]
+        print(formatting.render_table(("SEVERITY", "RULE", "PATH", "DETAIL"), rows))
+    else:
+        for f in findings:
+            reporters.line(f"SCAN_FINDING\t{f.severity}\t{f.code}\t{f.path}\t{f.message}")
+
+    for item in result["redactedFiles"]:
+        tag = "SCAN_REDACTED" if item["applied"] else "SCAN_WOULD_REDACT"
+        reporters.line(f"{tag}\t{item['path']}\tcount={item['redactions']}")
+
+    if findings and not (args.redact and args.apply):
+        die(f"Secret/PII scan found {len(findings)} potential exposure(s).", error=PreflightError)
+    reporters.line("SCAN_OK\tclean")
+
+
+def _cmd_convert(rest: list[str]) -> None:
+    """Convert dataset files between JSONL, CSV, TSV, OpenAI chat, and ShareGPT formats."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard convert",
+        description="Convert between JSONL, JSON, CSV, TSV, OpenAI chat JSONL, and ShareGPT JSONL.",
+    )
+    parser.add_argument("path", help="Input dataset file (.jsonl, .json, .csv, .tsv)")
+    parser.add_argument("--output", required=True, help="Output file path")
+    parser.add_argument(
+        "--to",
+        required=True,
+        choices=("jsonl", "csv", "tsv", "openai", "sharegpt"),
+        help="Target dataset format",
+    )
+    parser.add_argument("--force", action="store_true", help="Overwrite existing output file")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    res = transform.convert_dataset_file(
+        Path(args.path), Path(args.output), target_format=args.to, force=args.force
+    )
+    reporters.line(
+        f"CONVERT_OK\t{res['output']}\tformat={res['targetFormat']}\t"
+        f"records={res['records']}\tbytes={res['bytes']}"
+    )
+
+
+def _cmd_sample(rest: list[str]) -> None:
+    """Deterministically sample or train/val split a JSONL, CSV, or TSV file."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard sample",
+        description="Deterministically sample or split a .jsonl, .csv, or .tsv file into train/val.",
+    )
+    parser.add_argument("path", help="Input .jsonl, .csv, or .tsv file")
+    parser.add_argument("--output", required=True, help="Output path for sampled/train file")
+    parser.add_argument("--n", type=int, help="Exact number of records to sample")
+    parser.add_argument("--ratio", type=float, help="Fraction of records to sample in (0, 1]")
+    parser.add_argument("--val-ratio", type=float, help="Split out this fraction into --val-output")
+    parser.add_argument("--val-output", help="Optional output path for validation split")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42)")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing output files")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    res = transform.sample_dataset_file(
+        Path(args.path),
+        Path(args.output),
+        n=args.n,
+        ratio=args.ratio,
+        seed=args.seed,
+        val_output=Path(args.val_output) if args.val_output else None,
+        val_ratio=args.val_ratio,
+        force=args.force,
+    )
+    reporters.line(
+        f"SAMPLE_OK\t{res['output']}\twritten={res['writtenRecords']}\t"
+        f"total={res['totalRecords']}\tseed={res['seed']}"
+    )
+    if res["valOutput"]:
+        reporters.line(f"SAMPLE_VAL\t{res['valOutput']}\trecords={res['valRecords']}")
+
+
 def _cmd_completion(rest: list[str]) -> None:
     """Output shell completion script for bash, zsh, or powershell."""
 
@@ -1640,9 +1764,12 @@ def _dispatch(name: str, rest: list[str]) -> None:
     handlers = {
         "init": _cmd_init,
         "check": _cmd_check,
+        "scan": _cmd_scan,
         "stats": _cmd_stats,
         "fix": _cmd_fix,
         "split": _cmd_split,
+        "convert": _cmd_convert,
+        "sample": _cmd_sample,
         "upload": _cmd_upload,
         "verify": _cmd_verify,
         "sync": _cmd_sync,

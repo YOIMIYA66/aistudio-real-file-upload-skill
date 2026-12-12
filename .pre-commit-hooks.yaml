@@ -14,3 +14,11 @@
   pass_filenames: false
   args: ["."]
   stages: [manual]
+
+- id: aistudio-guard-scan
+  name: AI Studio Dataset Guard (scan secrets & PII)
+  description: Block leaked API keys, tokens, private keys, emails, phone numbers, and ID cards in datasets before commit.
+  entry: aistudio-guard scan
+  language: python
+  pass_filenames: false
+  args: ["."]

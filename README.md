@@ -103,9 +103,12 @@ aistudio-guard completion bash   # 也支持 zsh / powershell
 | --- | --- | :---: |
 | `init [dir]` | 一键生成 `.aistudio-guard.toml` 与 `.guardignore` 模板 | 否 |
 | `check <path>` | 只读预检（LFS Pointer、`.gitattributes` 防护、远端冲突；`--deep` 深度体检） | 否 |
+| `scan <path>` | 零依赖密钥与 PII 隐私扫描（API Key/Token/邮箱/手机号/身份证校验），支持 `--redact --apply` 与 `--sarif` | 否 |
 | `stats <path>` | 零依赖 ML 数据集深度画像（记录数、重复率、CJK 感知 Token 估算、CSV 空值率，支持 `markdown`/`table`） | 否 |
 | `fix <path>` | 一键修复 UTF-8 BOM、CRLF 换行、JSONL 空行及重复行（默认预览，加 `--apply` 生效） | 否 |
 | `split <file>` | 零依赖流式分片超大 `.jsonl`/`.csv`/`.tsv`（CSV/TSV 自动保留表头） | 否 |
+| `convert <file>` | 零依赖格式互转（`CSV`/`TSV`/`JSONL`/`OpenAI chat`/`ShareGPT`） | 否 |
+| `sample <file>` | 固定随机种子的确定性抽样与一键 `train`/`val` 划分 | 否 |
 | `upload <path>` | 预检 → 快照 → 上传 → 校验，支持 `--skip-unchanged`、`--workers`、`--exclude`、`--receipt` | 是 |
 | `sync <dir>` | 对比本地与远端 Git blob SHA，输出 `ADD/UPDATE/SKIP/REMOTE_ONLY` 计划；`--apply` 执行上传 | 仅 `--apply` |
 | `pull <dest>` | 并发增量拉取远端数据集，强制拦截 LFS 指针并校验每个文件的 Git blob SHA | 否（写本地） |

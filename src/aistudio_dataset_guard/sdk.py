@@ -18,7 +18,9 @@ from . import (
     receipt,
     reporters,
     sanitizer,
+    security,
     snapshot,
+    transform,
 )
 from .exceptions import PreflightError, UsageError, VerificationError, die
 
@@ -391,6 +393,51 @@ class GuardClient:
         """Compare two dataset directories or dataset.lock.json files."""
 
         return lifecycle.diff_snapshots(Path(source_a), Path(source_b), excludes=self.exclude)
+
+    def scan(self, path: str | Path, *, redact: bool = False, apply: bool = False) -> dict[str, Any]:
+        """Scan dataset files for leaked secrets and PII, with optional in-place redaction."""
+
+        files = self._collect(path)
+        return security.scan_dataset_files(files, redact=redact, apply=apply)
+
+    @staticmethod
+    def convert(
+        input_path: str | Path,
+        output_path: str | Path,
+        *,
+        target_format: str,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Convert between JSONL, CSV, TSV, OpenAI chat JSONL, and ShareGPT JSONL."""
+
+        return transform.convert_dataset_file(
+            Path(input_path), Path(output_path), target_format=target_format, force=force
+        )
+
+    @staticmethod
+    def sample(
+        input_path: str | Path,
+        output_path: str | Path,
+        *,
+        n: int | None = None,
+        ratio: float | None = None,
+        seed: int = 42,
+        val_output: str | Path | None = None,
+        val_ratio: float | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Deterministically sample or train/val split a JSONL, CSV, or TSV file."""
+
+        return transform.sample_dataset_file(
+            Path(input_path),
+            Path(output_path),
+            n=n,
+            ratio=ratio,
+            seed=seed,
+            val_output=Path(val_output) if val_output is not None else None,
+            val_ratio=val_ratio,
+            force=force,
+        )
 
     def generate_card(self, local_dir: str | Path, *, name: str | None = None) -> str:
         """Render a Markdown Dataset Card for ``local_dir``."""

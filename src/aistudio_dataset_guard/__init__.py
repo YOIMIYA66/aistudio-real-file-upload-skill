@@ -25,6 +25,8 @@ from .receipt import (
 from .sanitizer import FixItem, fix_dataset_files, split_dataset_file
 from .sarif import build_sarif_report, write_sarif_report
 from .sdk import GuardClient
+from .security import scan_dataset_files
+from .transform import convert_dataset_file, sample_dataset_file
 
 __version__ = "0.1.0"
 
@@ -46,6 +48,7 @@ __all__ = [
     "__version__",
     "build_receipt",
     "build_sarif_report",
+    "convert_dataset_file",
     "diff_snapshots",
     "fix_dataset_files",
     "load_project_config",
@@ -53,7 +56,9 @@ __all__ = [
     "profile_dataset",
     "pull_dataset",
     "render_stats_markdown",
+    "sample_dataset_file",
     "save_upload_state",
+    "scan_dataset_files",
     "split_dataset_file",
     "verify_against_lock",
     "verify_remote_against_lock",

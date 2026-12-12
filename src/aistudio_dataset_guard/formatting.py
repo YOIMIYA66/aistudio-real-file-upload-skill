@@ -49,7 +49,7 @@ def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join(lines)
 
 
-_SUBCOMMANDS = "init check stats fix split upload verify sync pull diff ls clean lock init-card doctor completion"
+_SUBCOMMANDS = "init check scan stats fix split convert sample upload verify sync pull diff ls clean lock init-card doctor completion"
 
 
 def generate_completion(shell: str) -> str:
@@ -67,7 +67,7 @@ _aistudio_guard_complete() {{
         COMPREPLY=( $(compgen -W "${{commands}} --json --version --help" -- "${{cur}}") )
         return 0
     fi
-    COMPREPLY=( $(compgen -W "--repo-id --branch --workers --json --help --verify --dry-run --apply --deep --skip-unchanged --exclude --receipt --format --resume --state-file --max-lines --max-mb --dedupe-jsonl --sarif --fail-on-warning --overwrite" -- "${{cur}}") )
+    COMPREPLY=( $(compgen -W "--repo-id --branch --workers --json --help --verify --dry-run --apply --deep --skip-unchanged --exclude --receipt --format --resume --state-file --max-lines --max-mb --dedupe-jsonl --sarif --fail-on-warning --overwrite --redact --to --val-ratio --seed" -- "${{cur}}") )
 }}
 complete -F _aistudio_guard_complete aistudio-guard aistudio-dataset-guard
 """
@@ -82,7 +82,10 @@ _aistudio_guard() {
         'split:Stream-split large JSONL/CSV/TSV files into shards'
         'upload:Preflight, snapshot, upload and verify real files'
         'verify:Post-hoc audit of remote files and .gitattributes'
+        'scan:Scan and optionally redact leaked secrets and PII before upload'
         'stats:Deep ML dataset profile (records, duplicates, token estimate, CSV nulls)'
+        'convert:Convert between JSONL, CSV, TSV, OpenAI chat and ShareGPT formats'
+        'sample:Deterministically sample or train/val split JSONL/CSV/TSV datasets'
         'sync:Terraform-style diff plan with optional --apply'
         'pull:Incrementally pull remote dataset with LFS-pointer blocking and SHA check'
         'diff:Compare two dataset directories or lockfiles with byte deltas'

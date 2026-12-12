@@ -21,6 +21,9 @@ First packaged release. The pre-package single script is now a full-featured PyP
 - Subcommands:
   - `init` (scaffold starter `.aistudio-guard.toml` and `.guardignore`).
   - `check` (read-only preflight + `--deep` dataset health inspection including CSV column consistency, JSONL exact duplicate detection, BOM/CRLF warnings, `--sarif` 2.1.0 output for GitHub Code Scanning, `--fail-on-warning`, and `--format table`).
+  - `scan` (zero-dependency secret & PII scanner/redactor for API keys, tokens, emails, phones, and checksum-verified China ID cards, with `--redact --apply` and `--sarif`).
+  - `convert` (zero-dependency converter across JSONL, JSON, CSV, TSV, OpenAI chat JSONL, and ShareGPT JSONL).
+  - `sample` (deterministic seed-based sampler and one-command train/val splitter for JSONL, CSV, and TSV).
   - `stats` (zero-dependency streaming ML dataset profiler: JSONL record/duplicate/percentile/CJK-aware token estimation, CSV/TSV column null rates, Markdown & table output).
   - `fix` (dry-run by default; `--apply` strips UTF-8 BOM, normalizes CRLF to LF, removes blank lines and optional `--dedupe-jsonl` duplicates safely in binary mode).
   - `split` (zero-dependency streaming splitter for oversized `.jsonl`, `.csv`, and `.tsv` files by `--max-lines` or `--max-mb`, preserving CSV/TSV headers on every shard).
