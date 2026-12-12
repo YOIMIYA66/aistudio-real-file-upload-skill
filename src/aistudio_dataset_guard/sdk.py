@@ -283,7 +283,7 @@ class GuardClient:
                 if item.action != "remote_only"
             }
             payload = receipt.build_receipt(
-                files, repo_id=self.repo_id, branch=self.branch, statuses=statuses
+                files, repo_id=self.repo_id, branch=self.branch, statuses=statuses, workers=self.workers
             )
             receipt.write_receipt(Path(receipt_path), payload, force=True)
         return plan
@@ -485,7 +485,7 @@ class GuardClient:
 
         if receipt_path is not None:
             payload = receipt.build_receipt(
-                files, repo_id=self.repo_id, branch=self.branch, statuses=statuses
+                files, repo_id=self.repo_id, branch=self.branch, statuses=statuses, workers=self.workers
             )
             receipt.write_receipt(Path(receipt_path), payload, force=True)
         return uploaded
@@ -496,7 +496,7 @@ class GuardClient:
         """Generate a cryptographic dataset.lock.json for ``local_dir``."""
 
         files = self._collect(local_dir)
-        payload = receipt.build_receipt(files, repo_id=self.repo_id, branch=self.branch)
+        payload = receipt.build_receipt(files, repo_id=self.repo_id, branch=self.branch, workers=self.workers)
         return receipt.write_receipt(Path(output_path), payload, force=force)
 
     def verify_lock(self, local_dir: str | Path, lock_path: str | Path) -> list[dict[str, Any]]:

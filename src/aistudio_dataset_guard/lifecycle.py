@@ -36,11 +36,11 @@ def _snapshot_entries_from_source(
         files, _ignored = ignore.filter_files(files, patterns)
     result: dict[str, dict[str, Any]] = {}
     for local_path, repo_path in files:
-        data = local_path.read_bytes()
+        size, sha256_hex, git_sha = receipt.dual_hash_file(local_path)
         result[repo_path] = {
-            "size": len(data),
-            "gitBlobSha": client.git_blob_sha(data),
-            "sha256": receipt.sha256_bytes(data),
+            "size": size,
+            "gitBlobSha": git_sha,
+            "sha256": sha256_hex,
         }
     return result
 

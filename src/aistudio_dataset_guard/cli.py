@@ -700,6 +700,7 @@ def _run_legacy(args: argparse.Namespace) -> None:
             branch=branch,
             tool_version=__version__,
             statuses=statuses,
+            workers=workers,
         )
         resolved_receipt, receipt_digest = receipt.write_receipt(
             Path(receipt_path), payload, force=True
@@ -1029,6 +1030,11 @@ def _cmd_sync(rest: list[str]) -> None:
     parser.add_argument("--repo-id")
     parser.add_argument("--branch")
     parser.add_argument("--workers", type=int)
+    parser.add_argument(
+        "--upload-workers",
+        type=int,
+        help="Controlled concurrent upload workers for --apply (default: 1 or .aistudio-guard.toml)",
+    )
     parser.add_argument("--exclude", action="append", default=[])
     parser.add_argument("--receipt", help="Write a cryptographic JSON receipt after --apply")
     parser.add_argument("--format", choices=("tab", "table"), default="tab")
@@ -1070,9 +1076,28 @@ def _cmd_sync(rest: list[str]) -> None:
     token = config.token_from_env()
     branch = args.branch or proj.branch or config.default_branch()
     workers = max(1, args.workers or proj.workers or config.DEFAULT_WORKERS)
+    upload_workers = max(1, args.upload_workers or proj.upload_workers or 1)
 
     plan = inspector.build_sync_plan(repo_id, token, files, branch=branch, workers=workers)
     summary = plan.summary()
+    reporters.set_data(
+        {
+            "repoId": repo_id,
+            "branch": branch,
+            "applied": bool(args.apply),
+            "summary": summary,
+            "items": [
+                {
+                    "path": item.path,
+                    "action": item.action,
+                    "size": item.size,
+                    "localSha": item.local_sha,
+                    "remoteSha": item.remote_sha,
+                }
+                for item in plan.items
+            ],
+        }
+    )
     reporters.line(
         f"SYNC_PLAN\tadd={summary['add']}\tupdate={summary['update']}\t"
         f"skip={summary['skip']}\tremote_only={summary['remote_only']}"
@@ -1104,23 +1129,81 @@ def _cmd_sync(rest: list[str]) -> None:
     actionable = [item for item in plan.items if item.action in ("add", "update")]
     uploaded_pairs: list[tuple[Path, str]] = []
     upload_sizes: dict[str, int] = {}
+    upload_offsets: dict[str, int] = {}
 
-    for idx, item in enumerate(actionable, start=1):
-        local_path = local_map[item.path]
-        data = local_path.read_bytes()
-        upload_sizes[item.path] = len(data)
-        reporters.progress(idx, len(actionable), f"Syncing {item.path} ({len(data)} bytes)")
-        _write_remote_file(
-            repo_id,
-            item.path,
-            data,
-            token,
-            f"sync real file {item.path}",
-            authorized_remote_sha=item.remote_sha if item.action == "update" else None,
-            branch=branch,
-        )
-        reporters.line(f"UPLOADED\t{item.path}\t{len(data)} bytes")
-        uploaded_pairs.append((local_path, item.path))
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snap_buf:
+        for item in actionable:
+            upload_offsets[item.path] = snap_buf.tell()
+            raw = local_map[item.path].read_bytes()
+            snap_buf.write(raw)
+            upload_sizes[item.path] = len(raw)
+            del raw
+        snap_buf.seek(0)
+
+        total = len(actionable)
+        total_bytes = sum(upload_sizes.values())
+        started = time.monotonic()
+        bytes_done = 0
+
+        if upload_workers > 1 and total > 1:
+            buf_lock = threading.Lock()
+            state_lock = threading.Lock()
+            done_count = 0
+
+            def _sync_one(item: models.SyncItem) -> None:
+                nonlocal bytes_done, done_count
+                with buf_lock:
+                    snap_buf.seek(upload_offsets[item.path])
+                    data = snap_buf.read(upload_sizes[item.path])
+                _write_remote_file(
+                    repo_id,
+                    item.path,
+                    data,
+                    token,
+                    f"sync real file {item.path}",
+                    authorized_remote_sha=item.remote_sha if item.action == "update" else None,
+                    branch=branch,
+                )
+                with state_lock:
+                    bytes_done += len(data)
+                    done_count += 1
+                    elapsed = time.monotonic() - started
+                    rate = formatting.format_throughput(bytes_done, elapsed)
+                    eta = formatting.format_eta(bytes_done, total_bytes, elapsed)
+                    reporters.progress(
+                        done_count,
+                        total,
+                        f"Synced {item.path} ({formatting.human_bytes(len(data))}, {rate}, {eta})",
+                    )
+                    reporters.line(f"UPLOADED\t{item.path}\t{len(data)} bytes")
+                    uploaded_pairs.append((local_map[item.path], item.path))
+
+            with ThreadPoolExecutor(max_workers=min(upload_workers, total)) as pool:
+                list(pool.map(_sync_one, actionable))
+        else:
+            for idx, item in enumerate(actionable, start=1):
+                data = snap_buf.read(upload_sizes[item.path])
+                elapsed = time.monotonic() - started
+                rate = formatting.format_throughput(bytes_done, elapsed) if bytes_done else "-"
+                eta = formatting.format_eta(bytes_done, total_bytes, elapsed) if bytes_done else "ETA --:--"
+                reporters.progress(
+                    idx,
+                    total,
+                    f"Syncing {item.path} ({formatting.human_bytes(len(data))}, {rate}, {eta})",
+                )
+                _write_remote_file(
+                    repo_id,
+                    item.path,
+                    data,
+                    token,
+                    f"sync real file {item.path}",
+                    authorized_remote_sha=item.remote_sha if item.action == "update" else None,
+                    branch=branch,
+                )
+                bytes_done += len(data)
+                reporters.line(f"UPLOADED\t{item.path}\t{len(data)} bytes")
+                uploaded_pairs.append((local_map[item.path], item.path))
+                del data
 
     if args.verify and uploaded_pairs:
         extensions = snapshot.upload_extensions(uploaded_pairs, None)
@@ -1154,6 +1237,7 @@ def _cmd_sync(rest: list[str]) -> None:
             branch=branch,
             tool_version=__version__,
             statuses=statuses,
+            workers=workers,
         )
         resolved_receipt, receipt_digest = receipt.write_receipt(
             Path(args.receipt), payload, force=True
@@ -1245,6 +1329,7 @@ def _cmd_lock(rest: list[str]) -> None:
     )
     parser.add_argument("--repo-id")
     parser.add_argument("--branch")
+    parser.add_argument("--workers", type=int, help="Concurrent hashing workers for lockfile creation")
     parser.add_argument("--exclude", action="append", default=[])
     parser.add_argument("--force", action="store_true", help="Allow overwriting --output")
     parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
@@ -1283,8 +1368,9 @@ def _cmd_lock(rest: list[str]) -> None:
     if args.output:
         repo_id = args.repo_id or proj.repo_id
         branch = args.branch or proj.branch or config.default_branch()
+        workers = max(1, args.workers or proj.workers or config.DEFAULT_WORKERS)
         payload = receipt.build_receipt(
-            files, repo_id=repo_id, branch=branch, tool_version=__version__
+            files, repo_id=repo_id, branch=branch, tool_version=__version__, workers=workers
         )
         resolved, digest = receipt.write_receipt(Path(args.output), payload, force=args.force)
         reporters.line(f"LOCK_WRITTEN\t{resolved}\tfiles={len(files)}")

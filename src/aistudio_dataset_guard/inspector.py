@@ -234,8 +234,8 @@ def build_sync_plan(
 
     def _hash_one(item: tuple[Path, str]) -> tuple[str, str, int]:
         local_path, repo_path = item
-        data = local_path.read_bytes()
-        return repo_path, client.git_blob_sha(data), len(data)
+        size = local_path.stat().st_size
+        return repo_path, client.git_blob_sha_file(local_path), size
 
     if workers > 1 and len(files) > 1:
         with ThreadPoolExecutor(max_workers=min(workers, len(files))) as pool:
@@ -512,7 +512,7 @@ def preflight_upload_targets(
             die(f"Remote upload target has no stable SHA: {repo_path}", error=RemoteError)
 
         if skip_unchanged:
-            local_sha = client.git_blob_sha(local_path.read_bytes())
+            local_sha = client.git_blob_sha_file(local_path)
             if current_sha == local_sha:
                 authorized[repo_path] = SKIP_UNCHANGED_MARKER
                 reporters.line(f"SKIPPED_UNCHANGED\t{repo_path}\tsha={current_sha}")
