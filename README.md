@@ -102,10 +102,13 @@ aistudio-guard completion bash   # 也支持 zsh / powershell
 | 子命令 | 作用 | 写远端 |
 | --- | --- | :---: |
 | `init [dir]` | 一键生成 `.aistudio-guard.toml` 与 `.guardignore` 模板 | 否 |
+| `audit <path>` | 一站式 **0–100 发布就绪度评分**（深度体检 + 隐私扫描 + 画像），导出自包含 `--html` 交互报告与 `--sarif` | 否 |
+| `pipeline <dir>` | 声明式一键串行执行 `fix,scan,check,stats,audit,lock,card`（支持 dry-run 与 fail-fast 门禁） | 否 |
 | `check <path>` | 只读预检（LFS Pointer、`.gitattributes` 防护、远端冲突；`--deep` 深度体检） | 否 |
 | `scan <path>` | 零依赖密钥与 PII 隐私扫描（API Key/Token/邮箱/手机号/身份证校验），支持 `--redact --apply` 与 `--sarif` | 否 |
 | `stats <path>` | 零依赖 ML 数据集深度画像（记录数、重复率、CJK 感知 Token 估算、CSV 空值率，支持 `markdown`/`table`） | 否 |
 | `fix <path>` | 一键修复 UTF-8 BOM、CRLF 换行、JSONL 空行及重复行（默认预览，加 `--apply` 生效） | 否 |
+| `filter <file>` | 流式清洗 JSONL 语料（长度过滤、必需字段校验、忽略大小写/标点/空格的归一化近似去重、坏行隔离） | 否 |
 | `split <file>` | 零依赖流式分片超大 `.jsonl`/`.csv`/`.tsv`（CSV/TSV 自动保留表头） | 否 |
 | `convert <file>` | 零依赖格式互转（`CSV`/`TSV`/`JSONL`/`OpenAI chat`/`ShareGPT`） | 否 |
 | `sample <file>` | 固定随机种子的确定性抽样与一键 `train`/`val` 划分 | 否 |

@@ -19,6 +19,9 @@ First packaged release. The pre-package single script is now a full-featured PyP
 - `.guardignore` and repeatable `--exclude` glob filtering across `check`, `fix`,
   `upload`, `sync`, `verify`, and `lock`.
 - Subcommands:
+  - `audit` (all-in-one 0-100 Dataset Readiness Score combining deep health, secret/PII scan, and ML profiling, with zero-dependency self-contained `--html` and `--sarif` export).
+  - `pipeline` (declarative fail-fast local dataset preparation runner chaining `fix,scan,check,stats,audit,lock,card` in one command).
+  - `filter` (streaming JSONL LLM corpus filter with min/max char bounds, required schema keys, invalid-line isolation, and case/punctuation/whitespace-normalized near-deduplication).
   - `init` (scaffold starter `.aistudio-guard.toml` and `.guardignore`).
   - `check` (read-only preflight + `--deep` dataset health inspection including CSV column consistency, JSONL exact duplicate detection, BOM/CRLF warnings, `--sarif` 2.1.0 output for GitHub Code Scanning, `--fail-on-warning`, and `--format table`).
   - `scan` (zero-dependency secret & PII scanner/redactor for API keys, tokens, emails, phones, and checksum-verified China ID cards, with `--redact --apply` and `--sarif`).

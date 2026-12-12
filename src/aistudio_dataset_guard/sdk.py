@@ -14,6 +14,7 @@ from . import (
     lifecycle,
     models,
     paths,
+    pipeline,
     profiler,
     receipt,
     reporters,
@@ -436,6 +437,51 @@ class GuardClient:
             seed=seed,
             val_output=Path(val_output) if val_output is not None else None,
             val_ratio=val_ratio,
+            force=force,
+        )
+
+    def audit(self, path: str | Path) -> dict[str, Any]:
+        """Run full readiness audit (deep health + secret/PII scan + stats) returning 0-100 score."""
+
+        files = self._collect(path)
+        return pipeline.compute_readiness_audit(files)
+
+    def run_pipeline(
+        self,
+        local_dir: str | Path,
+        *,
+        steps: list[str],
+        apply: bool = False,
+    ) -> dict[str, Any]:
+        """Run a declarative local dataset preparation pipeline."""
+
+        files = self._collect(local_dir)
+        return pipeline.run_local_pipeline(
+            Path(local_dir), files, steps=steps, apply=apply, repo_id=self.repo_id, branch=self.branch
+        )
+
+    @staticmethod
+    def filter_jsonl(
+        input_path: str | Path,
+        output_path: str | Path,
+        *,
+        min_chars: int | None = None,
+        max_chars: int | None = None,
+        require_keys: list[str] | None = None,
+        dedupe_normalized: bool = False,
+        drop_invalid: bool = True,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Stream-filter a JSONL corpus by validity, schema keys, length, and normalized dedupe."""
+
+        return transform.filter_jsonl_file(
+            Path(input_path),
+            Path(output_path),
+            min_chars=min_chars,
+            max_chars=max_chars,
+            require_keys=require_keys,
+            dedupe_normalized=dedupe_normalized,
+            drop_invalid=drop_invalid,
             force=force,
         )
 

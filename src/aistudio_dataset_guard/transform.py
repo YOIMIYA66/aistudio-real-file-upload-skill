@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import random
+import re
 from pathlib import Path
 from typing import Any
 
@@ -247,4 +249,121 @@ def sample_dataset_file(
         "valOutput": val_path_str,
         "valRecords": val_written,
         "seed": seed,
+    }
+
+
+_NORM_SPACE_RE = re.compile(r"\s+")
+_NORM_PUNCT_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
+
+
+def _extract_row_text(obj: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for val in obj.values():
+        if isinstance(val, str):
+            parts.append(val)
+        elif isinstance(val, list):
+            for elem in val:
+                if isinstance(elem, dict):
+                    for v in elem.values():
+                        if isinstance(v, str):
+                            parts.append(v)
+                elif isinstance(elem, str):
+                    parts.append(elem)
+    return " ".join(parts)
+
+
+def _normalized_fingerprint(text: str) -> str:
+    folded = _NORM_PUNCT_RE.sub(" ", text.lower())
+    collapsed = _NORM_SPACE_RE.sub(" ", folded).strip()
+    return hashlib.sha256(collapsed.encode("utf-8")).hexdigest()
+
+
+def filter_jsonl_file(
+    input_path: Path,
+    output_path: Path,
+    *,
+    min_chars: int | None = None,
+    max_chars: int | None = None,
+    require_keys: list[str] | None = None,
+    dedupe_normalized: bool = False,
+    drop_invalid: bool = True,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Stream-filter a JSONL LLM corpus by validity, required schema keys, text length, and normalized dedupe."""
+
+    resolved_in = snapshot.validate_local_upload_file(input_path)
+    if resolved_in.suffix.lower() != ".jsonl":
+        die(f"filter only supports .jsonl files, got: {resolved_in.name}", error=UsageError)
+    if min_chars is not None and min_chars < 0:
+        die("--min-chars must be >= 0.", error=UsageError)
+    if max_chars is not None and max_chars <= 0:
+        die("--max-chars must be > 0.", error=UsageError)
+    if min_chars is not None and max_chars is not None and min_chars > max_chars:
+        die("--min-chars cannot exceed --max-chars.", error=UsageError)
+
+    resolved_out = output_path.resolve()
+    if resolved_out.exists() and not force:
+        die(f"Refusing to overwrite existing file: {resolved_out}. Pass --force.", error=UsageError)
+    resolved_out.parent.mkdir(parents=True, exist_ok=True)
+
+    req_keys = [k.strip() for k in (require_keys or []) if k.strip()]
+    seen_fps: set[str] = set()
+    total = 0
+    kept = 0
+    dropped_invalid = 0
+    dropped_schema = 0
+    dropped_length = 0
+    dropped_duplicate = 0
+
+    with resolved_in.open("rb") as src, resolved_out.open("wb") as dst:
+        for raw_line in src:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            total += 1
+            try:
+                obj = json.loads(stripped.decode("utf-8-sig"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                if drop_invalid:
+                    dropped_invalid += 1
+                    continue
+                die(f"Invalid JSONL line {total} in {resolved_in.name}.", error=UsageError)
+            if not isinstance(obj, dict):
+                if drop_invalid:
+                    dropped_invalid += 1
+                    continue
+                die(f"Expected JSON object at line {total} in {resolved_in.name}.", error=UsageError)
+
+            if req_keys and not all(k in obj and obj[k] not in (None, "") for k in req_keys):
+                dropped_schema += 1
+                continue
+
+            row_text = _extract_row_text(obj)
+            text_len = len(row_text)
+            if (min_chars is not None and text_len < min_chars) or (
+                max_chars is not None and text_len > max_chars
+            ):
+                dropped_length += 1
+                continue
+
+            if dedupe_normalized:
+                fp = _normalized_fingerprint(row_text)
+                if fp in seen_fps:
+                    dropped_duplicate += 1
+                    continue
+                seen_fps.add(fp)
+
+            dst.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+            kept += 1
+
+    return {
+        "input": str(resolved_in),
+        "output": str(resolved_out),
+        "total": total,
+        "kept": kept,
+        "retentionRatio": round(kept / total, 4) if total else 0.0,
+        "droppedInvalid": dropped_invalid,
+        "droppedSchema": dropped_schema,
+        "droppedLength": dropped_length,
+        "droppedDuplicate": dropped_duplicate,
     }

@@ -30,7 +30,12 @@ export AISTUDIO_ACCESS_TOKEN="your_token_here"
 # 0. Scaffold .aistudio-guard.toml and .guardignore
 aistudio-guard init ./processed --repo-id <owner>/<dataset-repo>
 
-# 1. Read-only preflight + deep dataset health check (+ SARIF 2.1.0 for GitHub Code Scanning)
+# 1. All-in-one 0-100 readiness audit (+ self-contained HTML report) & declarative pipeline
+aistudio-guard audit ./processed --html readiness.html --sarif audit.sarif
+aistudio-guard pipeline ./processed --steps fix,scan,check,stats,audit,lock,card --apply
+aistudio-guard filter ./raw.jsonl --output ./clean.jsonl --min-chars 10 --require-keys instruction,output --dedupe-normalized
+
+# 2. Read-only preflight + deep dataset health check (+ SARIF 2.1.0 for GitHub Code Scanning)
 aistudio-guard check ./processed --deep --format table --sarif report.sarif --fail-on-warning
 aistudio-guard scan ./processed --redact --apply                  # detect & redact leaked keys/PII
 aistudio-guard stats ./processed --format markdown

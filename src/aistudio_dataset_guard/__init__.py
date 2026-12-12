@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__version__ = "0.1.0"
+
 from .exceptions import (
     GuardError,
     ManifestAuthError,
@@ -14,6 +16,7 @@ from .exceptions import (
 from .ignore import ProjectConfig, load_project_config
 from .lifecycle import diff_snapshots, pull_dataset
 from .models import HealthFinding, Report, SyncItem, SyncPlan
+from .pipeline import compute_readiness_audit, render_audit_html, run_local_pipeline
 from .profiler import profile_dataset, render_stats_markdown
 from .receipt import (
     build_receipt,
@@ -26,9 +29,7 @@ from .sanitizer import FixItem, fix_dataset_files, split_dataset_file
 from .sarif import build_sarif_report, write_sarif_report
 from .sdk import GuardClient
 from .security import scan_dataset_files
-from .transform import convert_dataset_file, sample_dataset_file
-
-__version__ = "0.1.0"
+from .transform import convert_dataset_file, filter_jsonl_file, sample_dataset_file
 
 __all__ = [
     "FixItem",
@@ -48,14 +49,18 @@ __all__ = [
     "__version__",
     "build_receipt",
     "build_sarif_report",
+    "compute_readiness_audit",
     "convert_dataset_file",
     "diff_snapshots",
+    "filter_jsonl_file",
     "fix_dataset_files",
     "load_project_config",
     "load_upload_state",
     "profile_dataset",
     "pull_dataset",
+    "render_audit_html",
     "render_stats_markdown",
+    "run_local_pipeline",
     "sample_dataset_file",
     "save_upload_state",
     "scan_dataset_files",

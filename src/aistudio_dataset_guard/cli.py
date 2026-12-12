@@ -23,6 +23,7 @@ from . import (
     lifecycle,
     models,
     paths,
+    pipeline,
     profiler,
     receipt,
     reporters,
@@ -46,10 +47,13 @@ local_sources = snapshot
 
 SUBCOMMANDS = (
     "init",
+    "audit",
+    "pipeline",
     "check",
     "scan",
     "stats",
     "fix",
+    "filter",
     "split",
     "convert",
     "sample",
@@ -74,10 +78,13 @@ Safety-first dataset upload guard for Baidu AI Studio dataset repositories.
 
 commands:
   init        Scaffold .aistudio-guard.toml and .guardignore in a dataset directory
+  audit       All-in-one 0-100 readiness score + self-contained --html & --sarif report
+  pipeline    Run a declarative fail-fast preparation pipeline (--steps fix,scan,check,lock)
   check       Read-only preflight (LFS pointers, --deep health check, --sarif, remote conflicts)
   scan        Scan and optionally --redact leaked API keys, tokens, emails, phones and IDs
   stats       Deep ML dataset profile (records, duplicates, token estimate, CSV null rates)
   fix         Auto-fix UTF-8 BOM, CRLF endings, blank lines and JSONL duplicates (--apply)
+  filter      Stream-filter JSONL corpus by length, required keys and normalized near-dedupe
   split       Stream-split large JSONL/CSV/TSV files into upload-friendly shards
   convert     Convert between JSONL, CSV, TSV, OpenAI chat JSONL and ShareGPT JSONL
   sample      Deterministically sample or train/val split JSONL, CSV or TSV files
@@ -1748,6 +1755,143 @@ def _cmd_sample(rest: list[str]) -> None:
         reporters.line(f"SAMPLE_VAL\t{res['valOutput']}\trecords={res['valRecords']}")
 
 
+
+def _cmd_audit(rest: list[str]) -> None:
+    """Run all-in-one readiness audit (0-100 score) with optional HTML and SARIF export."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard audit",
+        description="Compute a 0-100 dataset readiness score (deep health + secret/PII scan + stats).",
+    )
+    parser.add_argument("path", help="Local dataset directory or file to audit")
+    parser.add_argument("--html", help="Write a self-contained HTML readiness report to this path")
+    parser.add_argument("--sarif", help="Write a SARIF 2.1.0 report to this path")
+    parser.add_argument("--min-score", type=int, default=80, help="Minimum passing score (default: 80)")
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    proj = ignore.load_project_config(Path(args.path) if Path(args.path).exists() else None)
+    excludes = list(proj.ignore) + list(args.exclude or [])
+    files = _collect_files(args.path, None, excludes=excludes)
+    audit = pipeline.compute_readiness_audit(files)
+    counts = audit["counts"]
+    reporters.line(
+        f"AUDIT_SCORE\tscore={audit['score']}/100\tgrade={audit['grade']}\t"
+        f"ready={audit['ready']}\terrors={counts['healthErrors'] + counts['secretErrors']}\t"
+        f"warnings={counts['healthWarnings'] + counts['piiWarnings']}"
+    )
+    if args.html:
+        html_path = Path(args.html).resolve()
+        html_path.parent.mkdir(parents=True, exist_ok=True)
+        html_path.write_bytes(pipeline.render_audit_html(audit).encode("utf-8"))
+        reporters.line(f"AUDIT_HTML\t{html_path}")
+    if args.sarif:
+        doc = sarif.build_sarif_report(audit["_finding_objects"], tool_version=__version__)
+        out_s = sarif.write_sarif_report(Path(args.sarif), doc)
+        reporters.line(f"SARIF_WRITTEN\t{out_s}\tresults={len(audit['_finding_objects'])}")
+
+    if audit["score"] < args.min_score or not audit["ready"]:
+        die(
+            f"Dataset readiness audit failed: score={audit['score']}/100 (grade={audit['grade']}, min={args.min_score}).",
+            error=PreflightError,
+        )
+    reporters.line("AUDIT_OK\tdataset is ready for release")
+
+
+def _cmd_pipeline(rest: list[str]) -> None:
+    """Run a declarative multi-step local dataset preparation pipeline."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard pipeline",
+        description="Execute fail-fast local dataset preparation stages in one command.",
+    )
+    parser.add_argument("path", help="Local dataset directory")
+    parser.add_argument(
+        "--steps",
+        default="fix,scan,check,stats,audit,lock,card",
+        help="Comma-separated steps (fix,scan,check,stats,audit,lock,card)",
+    )
+    parser.add_argument("--apply", action="store_true", help="Apply fixes/redactions and write lock/card files")
+    parser.add_argument("--repo-id")
+    parser.add_argument("--branch")
+    parser.add_argument("--html", help="Optional HTML report output path for the audit step")
+    parser.add_argument("--sarif", help="Optional SARIF output path for the audit step")
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--format", choices=("tab", "table"), default="tab")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    proj = ignore.load_project_config(Path(args.path) if Path(args.path).exists() else None)
+    excludes = list(proj.ignore) + list(args.exclude or [])
+    files = _collect_files(args.path, None, excludes=excludes)
+    steps = [s.strip() for s in args.steps.split(",") if s.strip()]
+    res = pipeline.run_local_pipeline(
+        Path(args.path),
+        files,
+        steps=steps,
+        apply=args.apply,
+        repo_id=args.repo_id or proj.repo_id,
+        branch=args.branch or proj.branch or config.default_branch(),
+        html_output=Path(args.html) if args.html else None,
+        sarif_output=Path(args.sarif) if args.sarif else None,
+    )
+    if args.format == "table" and not reporters.json_mode():
+        rows = [(s["step"], s["status"].upper(), f"{s['elapsedMs']} ms", s["detail"]) for s in res["steps"]]
+        print(formatting.render_table(("STEP", "STATUS", "TIME", "DETAIL"), rows))
+    else:
+        for s in res["steps"]:
+            reporters.line(f"PIPELINE_STEP\t{s['step']}\t{s['status']}\t{s['elapsedMs']}ms\t{s['detail']}")
+    reporters.line(f"PIPELINE_OK\tsteps={len(res['steps'])}\telapsed_ms={res['totalElapsedMs']}")
+
+
+def _cmd_filter(rest: list[str]) -> None:
+    """Stream-filter a JSONL corpus by validity, schema keys, text length, and normalized near-dedupe."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard filter",
+        description="Clean and filter a JSONL LLM corpus without external dependencies.",
+    )
+    parser.add_argument("path", help="Input .jsonl file")
+    parser.add_argument("--output", required=True, help="Output filtered .jsonl file")
+    parser.add_argument("--min-chars", type=int, help="Minimum extracted text length in characters")
+    parser.add_argument("--max-chars", type=int, help="Maximum extracted text length in characters")
+    parser.add_argument("--require-keys", help="Comma-separated required non-empty JSON keys")
+    parser.add_argument(
+        "--dedupe-normalized",
+        action="store_true",
+        help="Remove near-duplicate rows ignoring case, whitespace, and punctuation differences",
+    )
+    parser.add_argument("--strict-json", action="store_true", help="Fail instead of dropping invalid JSONL lines")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing output file")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    req_keys = [k.strip() for k in (args.require_keys or "").split(",") if k.strip()] or None
+    res = transform.filter_jsonl_file(
+        Path(args.path),
+        Path(args.output),
+        min_chars=args.min_chars,
+        max_chars=args.max_chars,
+        require_keys=req_keys,
+        dedupe_normalized=args.dedupe_normalized,
+        drop_invalid=not args.strict_json,
+        force=args.force,
+    )
+    reporters.line(
+        f"FILTER_OK\t{res['output']}\tkept={res['kept']}/{res['total']}\t"
+        f"retention={res['retentionRatio'] * 100:.1f}%\tdropped_invalid={res['droppedInvalid']}\t"
+        f"dropped_schema={res['droppedSchema']}\tdropped_length={res['droppedLength']}\t"
+        f"dropped_dupe={res['droppedDuplicate']}"
+    )
+
+
 def _cmd_completion(rest: list[str]) -> None:
     """Output shell completion script for bash, zsh, or powershell."""
 
@@ -1763,10 +1907,13 @@ def _cmd_completion(rest: list[str]) -> None:
 def _dispatch(name: str, rest: list[str]) -> None:
     handlers = {
         "init": _cmd_init,
+        "audit": _cmd_audit,
+        "pipeline": _cmd_pipeline,
         "check": _cmd_check,
         "scan": _cmd_scan,
         "stats": _cmd_stats,
         "fix": _cmd_fix,
+        "filter": _cmd_filter,
         "split": _cmd_split,
         "convert": _cmd_convert,
         "sample": _cmd_sample,

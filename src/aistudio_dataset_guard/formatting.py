@@ -49,7 +49,7 @@ def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join(lines)
 
 
-_SUBCOMMANDS = "init check scan stats fix split convert sample upload verify sync pull diff ls clean lock init-card doctor completion"
+_SUBCOMMANDS = "init audit pipeline check scan stats fix filter split convert sample upload verify sync pull diff ls clean lock init-card doctor completion"
 
 
 def generate_completion(shell: str) -> str:
@@ -67,7 +67,7 @@ _aistudio_guard_complete() {{
         COMPREPLY=( $(compgen -W "${{commands}} --json --version --help" -- "${{cur}}") )
         return 0
     fi
-    COMPREPLY=( $(compgen -W "--repo-id --branch --workers --json --help --verify --dry-run --apply --deep --skip-unchanged --exclude --receipt --format --resume --state-file --max-lines --max-mb --dedupe-jsonl --sarif --fail-on-warning --overwrite --redact --to --val-ratio --seed" -- "${{cur}}") )
+    COMPREPLY=( $(compgen -W "--repo-id --branch --workers --json --help --verify --dry-run --apply --deep --skip-unchanged --exclude --receipt --format --resume --state-file --max-lines --max-mb --dedupe-jsonl --sarif --fail-on-warning --overwrite --redact --to --val-ratio --seed --html --steps --min-chars --max-chars --require-keys --dedupe-normalized" -- "${{cur}}") )
 }}
 complete -F _aistudio_guard_complete aistudio-guard aistudio-dataset-guard
 """
@@ -77,6 +77,9 @@ _aistudio_guard() {
     local -a commands
     commands=(
         'init:Scaffold .aistudio-guard.toml and .guardignore'
+        'audit:0-100 dataset readiness score + self-contained HTML/SARIF report'
+        'pipeline:Run declarative multi-step local dataset preparation pipeline'
+        'filter:Stream-filter JSONL corpus by length, schema keys and near-dedupe'
         'check:Read-only preflight and deep dataset health check'
         'fix:Auto-fix UTF-8 BOM, CRLF endings and JSONL duplicates'
         'split:Stream-split large JSONL/CSV/TSV files into shards'
