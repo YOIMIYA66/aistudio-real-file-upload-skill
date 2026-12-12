@@ -11,8 +11,10 @@ from . import (
     ignore,
     inspector,
     lfs,
+    lifecycle,
     models,
     paths,
+    profiler,
     receipt,
     reporters,
     sanitizer,
@@ -357,6 +359,38 @@ class GuardClient:
         return receipt.verify_remote_against_lock(
             self.repo_id, self._token(), payload, branch=self.branch
         )
+
+    def pull(
+        self,
+        dest_dir: str | Path,
+        *,
+        prefix: str = "",
+        overwrite: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Incrementally pull remote dataset files with LFS-pointer blocking and SHA verification."""
+
+        return lifecycle.pull_dataset(
+            self.repo_id,
+            self._token(),
+            Path(dest_dir),
+            prefix=prefix,
+            branch=self.branch,
+            workers=self.workers,
+            overwrite=overwrite,
+            dry_run=dry_run,
+        )
+
+    def stats(self, path: str | Path) -> dict[str, Any]:
+        """Compute a zero-dependency ML dataset profile (records, dupes, token estimate, CSV nulls)."""
+
+        files = self._collect(path)
+        return profiler.profile_dataset(files)
+
+    def diff(self, source_a: str | Path, source_b: str | Path) -> dict[str, Any]:
+        """Compare two dataset directories or dataset.lock.json files."""
+
+        return lifecycle.diff_snapshots(Path(source_a), Path(source_b), excludes=self.exclude)
 
     def generate_card(self, local_dir: str | Path, *, name: str | None = None) -> str:
         """Render a Markdown Dataset Card for ``local_dir``."""

@@ -65,7 +65,8 @@ ignore = ["*.tmp", ".DS_Store", "__pycache__/"]
 aistudio-guard init ./processed --repo-id <owner>/<dataset-repo>
 
 # 1. 只读预检 + 深度数据体检（LFS Pointer/空文件/UTF-8/JSONL 断行/重复行/BOM-CRLF/CSV 列校验）
-aistudio-guard check ./processed --deep --format table
+aistudio-guard check ./processed --deep --format table --sarif report.sarif --fail-on-warning
+aistudio-guard stats ./processed --format markdown
 
 # 2. 自动修复 BOM / CRLF / JSONL 空行与重复行，并对超大文件流式分片
 aistudio-guard fix ./processed --dedupe-jsonl --apply
@@ -102,10 +103,13 @@ aistudio-guard completion bash   # 也支持 zsh / powershell
 | --- | --- | :---: |
 | `init [dir]` | 一键生成 `.aistudio-guard.toml` 与 `.guardignore` 模板 | 否 |
 | `check <path>` | 只读预检（LFS Pointer、`.gitattributes` 防护、远端冲突；`--deep` 深度体检） | 否 |
+| `stats <path>` | 零依赖 ML 数据集深度画像（记录数、重复率、CJK 感知 Token 估算、CSV 空值率，支持 `markdown`/`table`） | 否 |
 | `fix <path>` | 一键修复 UTF-8 BOM、CRLF 换行、JSONL 空行及重复行（默认预览，加 `--apply` 生效） | 否 |
 | `split <file>` | 零依赖流式分片超大 `.jsonl`/`.csv`/`.tsv`（CSV/TSV 自动保留表头） | 否 |
 | `upload <path>` | 预检 → 快照 → 上传 → 校验，支持 `--skip-unchanged`、`--workers`、`--exclude`、`--receipt` | 是 |
 | `sync <dir>` | 对比本地与远端 Git blob SHA，输出 `ADD/UPDATE/SKIP/REMOTE_ONLY` 计划；`--apply` 执行上传 | 仅 `--apply` |
+| `pull <dest>` | 并发增量拉取远端数据集，强制拦截 LFS 指针并校验每个文件的 Git blob SHA | 否（写本地） |
+| `diff <a> <b>` | 对比任意两个本地目录或 `dataset.lock.json` 版本快照及字节增量 | 否 |
 | `ls` | 列出远端仓库文件与 Git blob SHA（支持 `--prefix` 与 `--format table`） | 否 |
 | `verify <path>` | 并发审计远端大小、`is_lfs` 标记与 `.gitattributes` | 否 |
 | `lock <dir>` | 生成或校验加密 `dataset.lock.json`（SHA-256 + Git blob SHA）检测本地漂移 | 否 |

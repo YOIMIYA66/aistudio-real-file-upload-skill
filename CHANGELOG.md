@@ -20,7 +20,8 @@ First packaged release. The pre-package single script is now a full-featured PyP
   `upload`, `sync`, `verify`, and `lock`.
 - Subcommands:
   - `init` (scaffold starter `.aistudio-guard.toml` and `.guardignore`).
-  - `check` (read-only preflight + `--deep` dataset health inspection including CSV column consistency, JSONL exact duplicate detection, BOM/CRLF warnings + `--format table`).
+  - `check` (read-only preflight + `--deep` dataset health inspection including CSV column consistency, JSONL exact duplicate detection, BOM/CRLF warnings, `--sarif` 2.1.0 output for GitHub Code Scanning, `--fail-on-warning`, and `--format table`).
+  - `stats` (zero-dependency streaming ML dataset profiler: JSONL record/duplicate/percentile/CJK-aware token estimation, CSV/TSV column null rates, Markdown & table output).
   - `fix` (dry-run by default; `--apply` strips UTF-8 BOM, normalizes CRLF to LF, removes blank lines and optional `--dedupe-jsonl` duplicates safely in binary mode).
   - `split` (zero-dependency streaming splitter for oversized `.jsonl`, `.csv`, and `.tsv` files by `--max-lines` or `--max-mb`, preserving CSV/TSV headers on every shard).
   - `upload` (preflight → snapshot → upload → verify, with `--skip-unchanged`,
@@ -28,6 +29,8 @@ First packaged release. The pre-package single script is now a full-featured PyP
     `--branch`, `--exclude`, and `--receipt`).
   - `sync` (Terraform-style `ADD / UPDATE / SKIP / REMOTE_ONLY` diff plan with
     `--format table`, `--apply`, and `--receipt`).
+  - `pull` (guarded incremental remote dataset pull with LFS-pointer blocking, `download_url` fallback, concurrent fetching, and Git blob SHA-1 verification).
+  - `diff` (compare any two dataset directories or `dataset.lock.json` snapshots with signed byte deltas).
   - `ls` (list remote dataset files and Git blob SHAs with `--prefix` and `--format table`).
   - `verify` (concurrent post-hoc audit of remote files and `.gitattributes`).
   - `lock` (generate and verify cryptographic `dataset.lock.json` files locally or zero-download against remote repositories via `--remote`).
@@ -37,7 +40,7 @@ First packaged release. The pre-package single script is now a full-featured PyP
   - `doctor` (environment, config, token, endpoint, and optional `--repo-id` probe).
   - `completion` (`bash`, `zsh`, and `powershell` completion scripts).
 - Native `.pre-commit-hooks.yaml` for running `aistudio-guard check --deep` and `fix --apply` in Git pre-commit workflows.
-- Thread-local `requests.Session` connection pooling, `Retry-After` header support,
+- High-concurrency `HTTPAdapter` connection pooling (`pool_maxsize=32`), adaptive write retry with idempotent SHA-1 recovery, real-time transfer throughput reporting, `Retry-After` header support,
   streaming `git_blob_sha_file()`, and bounded exponential backoff for idempotent GETs.
 - Transactional rollback of `.gitattributes` and hardened LFS rule matching.
 - Mandatory secret redaction across human stdout, stderr, and JSON `errors`.

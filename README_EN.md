@@ -30,8 +30,9 @@ export AISTUDIO_ACCESS_TOKEN="your_token_here"
 # 0. Scaffold .aistudio-guard.toml and .guardignore
 aistudio-guard init ./processed --repo-id <owner>/<dataset-repo>
 
-# 1. Read-only preflight + deep dataset health check
-aistudio-guard check ./processed --deep --format table
+# 1. Read-only preflight + deep dataset health check (+ SARIF 2.1.0 for GitHub Code Scanning)
+aistudio-guard check ./processed --deep --format table --sarif report.sarif --fail-on-warning
+aistudio-guard stats ./processed --format markdown
 
 # 2. Auto-fix UTF-8 BOM, CRLF endings, blank lines, and JSONL duplicates
 aistudio-guard fix ./processed --dedupe-jsonl --format table     # dry-run preview
@@ -47,7 +48,9 @@ aistudio-guard upload ./processed --skip-unchanged --state-file .upload-state.js
 aistudio-guard sync ./processed --format table
 aistudio-guard sync ./processed --apply --verify
 
-# 6. List remote files without downloading
+# 6. Incremental pull (blocks LFS pointers + verifies SHA) & snapshot diff
+aistudio-guard pull ./local_copy --repo-id <owner>/<dataset-repo> --workers 8
+aistudio-guard diff v1/dataset.lock.json v2/dataset.lock.json --format table
 aistudio-guard ls --prefix data/ --format table
 
 # 7. Cryptographic dataset lockfile (local + zero-download remote verification)

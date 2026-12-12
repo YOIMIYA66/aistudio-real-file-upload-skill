@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -19,11 +20,14 @@ from . import (
     ignore,
     inspector,
     lfs,
+    lifecycle,
     models,
     paths,
+    profiler,
     receipt,
     reporters,
     sanitizer,
+    sarif,
     snapshot,
     verifier,
 )
@@ -41,11 +45,14 @@ local_sources = snapshot
 SUBCOMMANDS = (
     "init",
     "check",
+    "stats",
     "fix",
     "split",
     "upload",
     "verify",
     "sync",
+    "pull",
+    "diff",
     "ls",
     "clean",
     "lock",
@@ -62,12 +69,15 @@ Safety-first dataset upload guard for Baidu AI Studio dataset repositories.
 
 commands:
   init        Scaffold .aistudio-guard.toml and .guardignore in a dataset directory
-  check       Read-only preflight (LFS pointers, optional --deep health check, remote conflicts)
+  check       Read-only preflight (LFS pointers, --deep health check, --sarif, remote conflicts)
+  stats       Deep ML dataset profile (records, duplicates, token estimate, CSV null rates)
   fix         Auto-fix UTF-8 BOM, CRLF endings, blank lines and JSONL duplicates (--apply)
   split       Stream-split large JSONL/CSV/TSV files into upload-friendly shards
   upload      Preflight, snapshot, upload (--skip-unchanged / --workers / --receipt) and verify
   verify      Post-hoc concurrent audit of remote file sizes, is_lfs flags and .gitattributes
   sync        Terraform-style diff plan (ADD / UPDATE / SKIP / REMOTE_ONLY) with --apply
+  pull        Incrementally pull remote dataset with LFS-pointer blocking and SHA check
+  diff        Compare two dataset directories or dataset.lock.json snapshots
   ls          List remote dataset files and Git blob SHAs without downloading
   clean       Manifest-authorized remote cleanup (--prefix or --backslash; requires --apply)
   lock        Generate or verify a cryptographic dataset.lock.json for reproducible releases
@@ -532,9 +542,12 @@ def _run_legacy(args: argparse.Namespace) -> None:
             return
 
         total = len(active_files)
+        upload_started = time.monotonic()
+        bytes_uploaded = 0
         for index, (_local_path, repo_path) in enumerate(active_files, start=1):
             data = snapshot_buf.read(upload_sizes[repo_path])
-            reporters.progress(index, total, f"Uploading {repo_path} ({len(data)} bytes)")
+            rate = formatting.format_throughput(bytes_uploaded, time.monotonic() - upload_started) if bytes_uploaded else "-"
+            reporters.progress(index, total, f"Uploading {repo_path} ({formatting.human_bytes(len(data))}, {rate})")
             try:
                 _write_remote_file(
                     args.repo_id,
@@ -558,6 +571,7 @@ def _run_legacy(args: argparse.Namespace) -> None:
                 }
                 upload_state["failed"].pop(repo_path, None)
                 receipt.save_upload_state(resolved_state_path, upload_state)
+            bytes_uploaded += len(data)
             reporters.line(f"UPLOADED\t{repo_path}\t{len(data)} bytes")
             del data
 
@@ -766,6 +780,8 @@ def _cmd_check(rest: list[str]) -> None:
         action="store_true",
         help="Run deep dataset health checks (empty files, UTF-8, JSON/JSONL integrity, large files)",
     )
+    parser.add_argument("--sarif", help="Write SARIF 2.1.0 report to this path for GitHub Code Scanning")
+    parser.add_argument("--fail-on-warning", action="store_true", help="Treat warnings as preflight failures (exit 10)")
     parser.add_argument("--format", choices=("tab", "table"), default="tab")
     parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
     args = parser.parse_args(rest)
@@ -836,8 +852,19 @@ def _cmd_check(rest: list[str]) -> None:
         for _p, finding in findings:
             reporters.line(f"CHECK_FINDING\t{finding}")
 
-    if findings:
-        die(f"Preflight found {len(findings)} issue(s).", error=PreflightError)
+    if args.sarif:
+        all_sarif_findings = list(local_findings)
+        for p_item, msg in findings:
+            if not any(f.path == p_item and f.message == msg for f in all_sarif_findings):
+                all_sarif_findings.append(
+                    models.HealthFinding(path=p_item, severity="error", code="remote_preflight", message=msg)
+                )
+        sarif_doc = sarif.build_sarif_report(all_sarif_findings, tool_version=__version__)
+        written_sarif = sarif.write_sarif_report(Path(args.sarif), sarif_doc)
+        reporters.line(f"SARIF_WRITTEN\t{written_sarif}\tresults={len(all_sarif_findings)}")
+    if findings or (args.fail_on_warning and warnings):
+        count = len(findings) + (len(warnings) if args.fail_on_warning else 0)
+        die(f"Preflight found {count} issue(s).", error=PreflightError)
     reporters.line("CHECK_OK\tno findings")
 
 
@@ -1447,6 +1474,156 @@ def _cmd_split(rest: list[str]) -> None:
             )
 
 
+
+def _cmd_stats(rest: list[str]) -> None:
+    """Deep ML dataset profile: records, duplicates, token estimates, and CSV null rates."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard stats",
+        description="Compute zero-dependency ML dataset statistics (JSONL, CSV/TSV, extensions).",
+    )
+    parser.add_argument("path", help="Local dataset directory or file to profile")
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--format", choices=("tab", "table", "markdown"), default="tab")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    proj = ignore.load_project_config(Path(args.path) if Path(args.path).exists() else None)
+    excludes = list(proj.ignore) + list(args.exclude or [])
+    files = _collect_files(args.path, None, excludes=excludes)
+    prof = profiler.profile_dataset(files)
+
+    reporters.line(
+        f"STATS_SUMMARY\tfiles={prof['fileCount']}\tbytes={prof['totalBytes']}\t"
+        f"jsonl_records={prof['jsonlRecords']}\tjsonl_dupes={prof['jsonlDuplicates']}\t"
+        f"est_tokens={prof['estimatedTokens']}\ttabular_rows={prof['tabularRows']}"
+    )
+    if reporters.json_mode():
+        for ext in prof["extensions"]:
+            reporters.line(
+                f"STATS_EXT\t{ext['extension']}\tfiles={ext['files']}\tbytes={ext['bytes']}"
+            )
+        return
+    if args.format == "markdown":
+        print(profiler.render_stats_markdown(prof), end="")
+    elif args.format == "table":
+        rows = [
+            (
+                ext["extension"],
+                str(ext["files"]),
+                formatting.human_bytes(ext["bytes"]),
+                f"{ext['share'] * 100:.1f}%",
+            )
+            for ext in prof["extensions"]
+        ]
+        print(formatting.render_table(("EXTENSION", "FILES", "SIZE", "SHARE"), rows))
+    else:
+        for ext in prof["extensions"]:
+            reporters.line(
+                f"STATS_EXT\t{ext['extension']}\tfiles={ext['files']}\tbytes={ext['bytes']}"
+            )
+
+
+def _cmd_pull(rest: list[str]) -> None:
+    """Incrementally pull remote dataset files with LFS-pointer blocking and SHA verification."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard pull",
+        description="Pull remote dataset files locally with incremental SHA skip and LFS-pointer blocking.",
+    )
+    parser.add_argument("dest_dir", help="Local destination directory")
+    parser.add_argument("--repo-id")
+    parser.add_argument("--prefix", default="", help="Optional remote directory prefix")
+    parser.add_argument("--branch")
+    parser.add_argument("--workers", type=int)
+    parser.add_argument("--overwrite", action="store_true", help="Overwrite differing local files")
+    parser.add_argument("--dry-run", action="store_true", help="Show pull plan without downloading")
+    parser.add_argument("--format", choices=("tab", "table"), default="tab")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    proj = ignore.load_project_config()
+    repo_id = _resolve_repo_id(args.repo_id, proj)
+    branch = args.branch or proj.branch or config.default_branch()
+    workers = max(1, args.workers or proj.workers or config.DEFAULT_WORKERS)
+    token = config.token_from_env()
+
+    result = lifecycle.pull_dataset(
+        repo_id,
+        token,
+        Path(args.dest_dir),
+        prefix=args.prefix,
+        branch=branch,
+        workers=workers,
+        overwrite=args.overwrite,
+        dry_run=args.dry_run,
+    )
+    reporters.line(
+        f"PULL_SUMMARY\trepo={result['repoId']}\tbranch={result['branch']}\t"
+        f"downloaded={len(result['downloaded'])}\tskipped={len(result['skipped'])}\t"
+        f"bytes={result['totalBytes']}"
+    )
+    if args.format == "table" and not reporters.json_mode():
+        rows = [("DOWNLOAD" if not args.dry_run else "WOULD_PULL", p) for p in result["downloaded"]]
+        rows += [("SKIP_UNCHANGED", p) for p in result["skipped"]]
+        if rows:
+            print(formatting.render_table(("ACTION", "PATH"), rows))
+    else:
+        tag = "PULL_WOULD_FETCH" if args.dry_run else "PULLED"
+        for p_item in result["downloaded"]:
+            reporters.line(f"{tag}\t{p_item}")
+        for p_item in result["skipped"]:
+            reporters.line(f"PULL_SKIPPED\t{p_item}")
+
+
+def _cmd_diff(rest: list[str]) -> None:
+    """Compare two dataset directories or dataset.lock.json snapshots."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard diff",
+        description="Compare two dataset directories or dataset.lock.json files.",
+    )
+    parser.add_argument("source_a", help="Baseline directory or dataset.lock.json")
+    parser.add_argument("source_b", help="Target directory or dataset.lock.json")
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--format", choices=("tab", "table"), default="tab")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    proj = ignore.load_project_config()
+    excludes = list(proj.ignore) + list(args.exclude or [])
+    result = lifecycle.diff_snapshots(Path(args.source_a), Path(args.source_b), excludes=excludes)
+    s = result["summary"]
+    reporters.line(
+        f"DIFF_SUMMARY\tadded={s['added']}\tremoved={s['removed']}\t"
+        f"modified={s['modified']}\tunchanged={s['unchanged']}\tbytes_delta={result['bytesDelta']}"
+    )
+    changed = [item for item in result["items"] if item["action"] != "unchanged"]
+    if args.format == "table" and not reporters.json_mode() and changed:
+        rows = [
+            (
+                item["action"].upper(),
+                item["path"],
+                formatting.human_bytes(item["sizeBefore"]),
+                formatting.human_bytes(item["sizeAfter"]),
+                f"{item['bytesDelta']:+d} B",
+            )
+            for item in changed
+        ]
+        print(formatting.render_table(("ACTION", "PATH", "BEFORE", "AFTER", "DELTA"), rows))
+    else:
+        for item in changed:
+            reporters.line(
+                f"DIFF_{item['action'].upper()}\t{item['path']}\tdelta={item['bytesDelta']:+d}"
+            )
+
+
 def _cmd_completion(rest: list[str]) -> None:
     """Output shell completion script for bash, zsh, or powershell."""
 
@@ -1463,11 +1640,14 @@ def _dispatch(name: str, rest: list[str]) -> None:
     handlers = {
         "init": _cmd_init,
         "check": _cmd_check,
+        "stats": _cmd_stats,
         "fix": _cmd_fix,
         "split": _cmd_split,
         "upload": _cmd_upload,
         "verify": _cmd_verify,
         "sync": _cmd_sync,
+        "pull": _cmd_pull,
+        "diff": _cmd_diff,
         "ls": _cmd_ls,
         "clean": _cmd_clean,
         "lock": _cmd_lock,

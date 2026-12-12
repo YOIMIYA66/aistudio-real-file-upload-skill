@@ -24,6 +24,8 @@ UTF8_BOM = b"\xef\xbb\xbf"
 
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_GET_ATTEMPTS = 3
+MAX_WRITE_ATTEMPTS = 3
+POOL_SIZE = 32
 BACKOFF_SECONDS = 1.0
 MAX_RETRY_AFTER_SECONDS = 30.0
 DEFAULT_GET_TIMEOUT = 60
@@ -43,6 +45,12 @@ def _get_session() -> Any | None:
     session = getattr(_THREAD_LOCAL, "session", None)
     if session is None:
         session = session_cls()
+        adapters_mod = getattr(requests, "adapters", None)
+        adapter_cls = getattr(adapters_mod, "HTTPAdapter", None) if adapters_mod else None
+        if adapter_cls is not None and hasattr(session, "mount"):
+            adapter = adapter_cls(pool_connections=POOL_SIZE, pool_maxsize=POOL_SIZE)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
         _THREAD_LOCAL.session = session
     return session
 
@@ -134,15 +142,27 @@ def request_json(
     token: str,
     *,
     timeout: int = DEFAULT_WRITE_TIMEOUT,
+    max_attempts: int = 1,
     **kwargs: Any,
 ) -> dict[str, Any]:
     headers = dict(kwargs.pop("headers", {}))
     headers["Authorization"] = f"token {token}"
     req_exc = getattr(requests, "RequestException", OSError)
-    try:
-        resp = _http_request(method, url, headers=headers, timeout=timeout, **kwargs)
-    except req_exc as exc:
-        die(f"{method} {url} failed: {exc}", error=RemoteError)
+    attempts = max(1, max_attempts)
+    resp: Any = None
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = _http_request(method, url, headers=headers, timeout=timeout, **kwargs)
+        except req_exc as exc:
+            if attempt == attempts:
+                die(f"{method} {url} failed: {exc}", error=RemoteError)
+            time.sleep(BACKOFF_SECONDS * (2 ** (attempt - 1)))
+            continue
+        if resp.status_code in RETRY_STATUSES and attempt < attempts:
+            retry_after = _parse_retry_after(resp)
+            time.sleep(retry_after if retry_after is not None else BACKOFF_SECONDS * (2 ** (attempt - 1)))
+            continue
+        break
     if resp.status_code >= 400:
         die(f"{method} {url} failed: HTTP {resp.status_code}: {resp.text[:500]}", error=RemoteError)
     try:
@@ -322,7 +342,24 @@ def write_file(
     if authorized_remote_sha is not None:
         payload["sha"] = authorized_remote_sha
         method = "PUT"
-    request_json(method, api_url(repo_id, path, base_url=base_url), token, json=payload)
+    url = api_url(repo_id, path, base_url=base_url)
+    try:
+        request_json(method, url, token, max_attempts=MAX_WRITE_ATTEMPTS, json=payload)
+    except RemoteError:
+        # Idempotent recovery: if a transient timeout/5xx occurred after the server committed
+        # the exact blob we sent, treat it as succeeded instead of failing the batch.
+        expected_sha = git_blob_sha(data)
+        try:
+            current = (
+                get_contents(repo_id, path, token, base_url=base_url)
+                if branch == config.DEFAULT_BRANCH
+                else get_contents(repo_id, path, token, branch=branch, base_url=base_url)
+            )
+        except Exception:
+            current = None
+        if isinstance(current, dict) and current.get("sha") == expected_sha:
+            return
+        raise
 
 
 def delete_file_at_sha(

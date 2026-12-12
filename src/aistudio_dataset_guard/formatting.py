@@ -19,6 +19,14 @@ def human_bytes(num_bytes: int | None) -> str:
     return f"{num_bytes} B"
 
 
+def format_throughput(num_bytes: int, elapsed_seconds: float) -> str:
+    """Format transfer speed as a compact human-readable rate."""
+
+    if elapsed_seconds <= 0:
+        return "-"
+    return f"{human_bytes(int(num_bytes / elapsed_seconds))}/s"
+
+
 def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     """Render an aligned plain-text table with zero external dependencies."""
 
@@ -41,7 +49,7 @@ def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join(lines)
 
 
-_SUBCOMMANDS = "init check fix split upload verify sync ls clean lock init-card doctor completion"
+_SUBCOMMANDS = "init check stats fix split upload verify sync pull diff ls clean lock init-card doctor completion"
 
 
 def generate_completion(shell: str) -> str:
@@ -59,7 +67,7 @@ _aistudio_guard_complete() {{
         COMPREPLY=( $(compgen -W "${{commands}} --json --version --help" -- "${{cur}}") )
         return 0
     fi
-    COMPREPLY=( $(compgen -W "--repo-id --branch --workers --json --help --verify --dry-run --apply --deep --skip-unchanged --exclude --receipt --format --resume --state-file --max-lines --max-mb --dedupe-jsonl" -- "${{cur}}") )
+    COMPREPLY=( $(compgen -W "--repo-id --branch --workers --json --help --verify --dry-run --apply --deep --skip-unchanged --exclude --receipt --format --resume --state-file --max-lines --max-mb --dedupe-jsonl --sarif --fail-on-warning --overwrite" -- "${{cur}}") )
 }}
 complete -F _aistudio_guard_complete aistudio-guard aistudio-dataset-guard
 """
@@ -74,7 +82,10 @@ _aistudio_guard() {
         'split:Stream-split large JSONL/CSV/TSV files into shards'
         'upload:Preflight, snapshot, upload and verify real files'
         'verify:Post-hoc audit of remote files and .gitattributes'
+        'stats:Deep ML dataset profile (records, duplicates, token estimate, CSV nulls)'
         'sync:Terraform-style diff plan with optional --apply'
+        'pull:Incrementally pull remote dataset with LFS-pointer blocking and SHA check'
+        'diff:Compare two dataset directories or lockfiles with byte deltas'
         'ls:List remote dataset files and Git blob SHAs'
         'clean:Manifest-authorized remote cleanup'
         'lock:Generate or verify a cryptographic dataset.lock.json'
