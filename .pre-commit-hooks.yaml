@@ -1,0 +1,24 @@
+- id: aistudio-guard-check
+  name: AI Studio Dataset Guard (check --deep)
+  description: Run read-only preflight and deep dataset health checks (LFS pointers, UTF-8, JSON/JSONL, CSV columns, large files) before commit.
+  entry: aistudio-guard check --deep
+  language: python
+  pass_filenames: false
+  args: ["."]
+
+- id: aistudio-guard-fix
+  name: AI Studio Dataset Guard (fix --apply)
+  description: Auto-fix UTF-8 BOM, CRLF line endings, and JSONL blank lines before commit.
+  entry: aistudio-guard fix --apply
+  language: python
+  pass_filenames: false
+  args: ["."]
+  stages: [manual]
+
+- id: aistudio-guard-scan
+  name: AI Studio Dataset Guard (scan secrets & PII)
+  description: Block leaked API keys, tokens, private keys, emails, phone numbers, and ID cards in datasets before commit.
+  entry: aistudio-guard scan
+  language: python
+  pass_filenames: false
+  args: ["."]

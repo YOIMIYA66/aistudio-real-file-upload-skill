@@ -32,7 +32,7 @@ Before the first remote configuration or upload write, the script reads and vali
 
 ```powershell
 $lfsManifest = Join-Path $env:TEMP ("aistudio-lfs-rule-change-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-dir "D:/path/to/processed" `
   --remove-lfs-rules `
@@ -44,7 +44,7 @@ Upload one new file:
 
 ```powershell
 $lfsManifest = Join-Path $env:TEMP ("aistudio-lfs-rule-change-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-file "D:/path/to/train.jsonl" `
   --path-in-repo train.jsonl `
@@ -58,7 +58,7 @@ If either command stops with `GITATTRIBUTES_CHANGE`, show the displayed `REMOVE_
 ```powershell
 $approvedGitAttributesSha = Read-Host "Approved .gitattributes SHA"
 $approvedLfsManifestSha256 = Read-Host "Approved LFS_RULE_MANIFEST_SHA256"
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-file "D:/path/to/train.jsonl" `
   --path-in-repo train.jsonl `
@@ -79,7 +79,7 @@ Replace an existing single file only when replacement is part of the user's requ
 ```powershell
 $approvedRemoteSha = Read-Host "Approved current remote SHA"
 $lfsManifest = Join-Path $env:TEMP ("aistudio-lfs-rule-change-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-file "D:/path/to/train.jsonl" `
   --path-in-repo train.jsonl `
@@ -96,7 +96,7 @@ Delete a whole folder prefix safely. Prefix cleanup is a separate destructive mo
 
 ```powershell
 $prefixManifest = Join-Path $env:TEMP ("aistudio-prefix-cleanup-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --delete-prefix data/ `
   --delete-prefix-manifest $prefixManifest
@@ -106,7 +106,7 @@ Only after the user explicitly authorizes the displayed prefix path/SHA pairs an
 
 ```powershell
 $approvedPrefixManifestSha256 = Read-Host "Approved PREFIX_MANIFEST_SHA256"
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --delete-prefix data/ `
   --confirm-delete `
@@ -120,7 +120,7 @@ Backslash cleanup is a separate mode: these commands inspect or delete exact rem
 
 ```powershell
 $manifest = Join-Path $env:TEMP ("aistudio-backslash-cleanup-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-dir "D:/path/to/processed" `
   --delete-backslash-paths `
@@ -131,7 +131,7 @@ Only after the user explicitly authorizes the displayed path/SHA pairs and `MANI
 
 ```powershell
 $approvedManifestSha256 = Read-Host "Approved MANIFEST_SHA256"
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --delete-backslash-paths `
   --confirm-delete-backslash-paths `
@@ -142,7 +142,7 @@ python scripts/upload_real_files.py `
 Publish a new dataset README:
 
 ```powershell
-python scripts/upload_real_files.py `
+aistudio-guard `
   --repo-id SylvanL/MedRecord-GraphNorm-CN `
   --local-file README.md `
   --path-in-repo README.md `
@@ -192,3 +192,33 @@ When creating a dataset README, include:
 - exact upload verification summary
 
 Use [`references/dataset_readme_template.md`](references/dataset_readme_template.md) when drafting README files.
+
+## Packaged CLI Subcommands (0.1.0+)
+
+When `aistudio-dataset-guard` is installed, prefer these 22 guarded subcommands (all support `--json` for a single machine-readable JSON document on stdout—including structured `data` payloads for analytical commands—and inherit defaults & quality gates from `.aistudio-guard.toml` / `.guardignore`):
+
+### Preparation, Security & Quality Gates
+- `aistudio-guard init [dir] --repo-id OWNER/REPO` — scaffold `.aistudio-guard.toml` (supports policy-as-code `fail_on_warning`, `min_audit_score`, `upload_workers`) and `.guardignore`.
+- `aistudio-guard audit <path> [--html report.html] [--sarif audit.sarif] [--min-score 80]` — all-in-one 0–100 Dataset Readiness Score (`A+`–`F`), combining deep health checks, secret/PII scan, and dataset stats into a self-contained HTML report or SARIF 2.1.0 output.
+- `aistudio-guard pipeline <dir> [--steps fix,scan,check,stats,audit,lock,card] [--apply]` — declarative fail-fast preparation pipeline with automatic snapshot rebinding after mutating steps.
+- `aistudio-guard check <path> [--deep] [--sarif check.sarif] [--fail-on-warning] [--format table]` — read-only preflight (LFS pointers, `.gitattributes` hazard, empty files, UTF-8, JSON/JSONL syntax & duplicates, BOM/CRLF, CSV column consistency, optional remote conflicts).
+- `aistudio-guard scan <path> [--redact --apply] [--sarif scan.sarif]` — detect and optionally redact leaked API keys, tokens, emails, phone numbers, and checksum-validated China 18-digit IDs.
+- `aistudio-guard stats <path> [--format table|markdown] [--json]` — zero-dependency ML dataset profiler (JSONL records, exact duplicates, percentiles, CJK-aware token estimates, CSV/TSV column null rates).
+- `aistudio-guard fix <path> [--dedupe-jsonl] [--apply]` — dry-run/apply repair for UTF-8 BOM, CRLF line endings, blank JSONL lines, and exact JSONL duplicates.
+- `aistudio-guard filter <file.jsonl> --output clean.jsonl [--min-chars N] [--max-chars N] [--require-keys k1,k2] [--dedupe-normalized]` — streaming JSONL corpus cleaner with normalized near-dedupe and invalid-line isolation.
+- `aistudio-guard split <file> [--max-lines N | --max-mb M]` — stream-split large JSONL/CSV/TSV files into upload-friendly shards while preserving headers.
+- `aistudio-guard convert <file> --to jsonl|csv|tsv|openai|sharegpt --output out` — convert between tabular and LLM chat formats.
+- `aistudio-guard sample <file> --output train.jsonl [--n N | --ratio R] [--val-ratio V --val-output val.jsonl] [--seed 42]` — deterministic sampling and train/val splitting.
+
+### Guarded Transfer, Sync & Release Verification
+- `aistudio-guard upload <path> [--skip-unchanged] [--workers 4] [--upload-workers 1] [--state-file state.json --resume] [--verify] [--receipt receipt.json]` — guarded upload with Git blob SHA deduplication, crash-recovery resume, adaptive retry, real-time throughput/ETA, and cryptographic receipt.
+- `aistudio-guard verify <path> [--repo-id OWNER/REPO]` — post-hoc concurrent audit of remote file sizes, `is_lfs` flags, pointer text, and `.gitattributes`.
+- `aistudio-guard sync <dir> [--apply --verify --format table]` — Terraform-style `ADD / UPDATE / SKIP / REMOTE_ONLY` diff plan (never deletes remote-only files).
+- `aistudio-guard pull <dest_dir> [--repo-id OWNER/REPO] [--prefix data/] [--overwrite]` — concurrent incremental downloader that blocks `is_lfs=true` and LFS pointer files and verifies Git blob SHA-1.
+- `aistudio-guard diff <source_a> <source_b> [--format table]` — compare two dataset directories or `dataset.lock.json` snapshots.
+- `aistudio-guard ls [--prefix data/] [--format table]` — inspect remote files and Git blob SHAs without downloading.
+- `aistudio-guard clean --prefix <dir/> | --backslash --manifest <file> [--manifest-sha256 <sha> --apply]` — manifest-authorized remote cleanup.
+- `aistudio-guard lock <dir> --output dataset.lock.json` / `aistudio-guard lock --verify dataset.lock.json [--remote]` — create or verify cryptographic dataset lockfiles locally or zero-download against the remote repository.
+- `aistudio-guard init-card <dir> --output README.md` — generate a Dataset Card with real file inventory and sample schema.
+- `aistudio-guard doctor [--repo-id OWNER/REPO]` — check Python, `requests`, config, token, endpoint, and optional repo `.gitattributes` status.
+- `aistudio-guard completion bash|zsh|powershell` — emit shell completion scripts.

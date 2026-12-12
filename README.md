@@ -1,169 +1,187 @@
-# AI Studio Real File Upload Skill
+# AI Studio Dataset Guard
 
-**Codex Skill：将本地训练数据作为真实文件上传至飞桨 AI Studio / 星河社区数据集仓库，彻底避免 JSONL / JSON / CSV 被误传成 Git LFS pointer。**
+**中文** | [English](README_EN.md)
 
-[![Codex Skill](docs/assets/badges/codex-skill.svg)](SKILL.md)
-[![Baidu AI Studio](docs/assets/badges/platform-baidu-ai-studio.svg)](#tldr--快速开始)
-[![Verified Real Files](docs/assets/badges/guard-no-lfs-pointer-sha-256-manifest.svg)](#验收标准)
+[![Codex Skill](https://raw.githubusercontent.com/YOIMIYA66/aistudio-real-file-upload-skill/main/docs/assets/badges/codex-skill.svg)](https://github.com/YOIMIYA66/aistudio-real-file-upload-skill/blob/main/SKILL.md)
+[![Baidu AI Studio](https://raw.githubusercontent.com/YOIMIYA66/aistudio-real-file-upload-skill/main/docs/assets/badges/platform-baidu-ai-studio.svg)](#快速开始)
+[![Verified Real Files](https://raw.githubusercontent.com/YOIMIYA66/aistudio-real-file-upload-skill/main/docs/assets/badges/guard-no-lfs-pointer-sha-256-manifest.svg)](#六项安全能力)
 
-> 核心规则与触发边界定义见 [`SKILL.md`](SKILL.md)，数据集说明模板见 [`references/dataset_readme_template.md`](references/dataset_readme_template.md)。
+**给飞桨 AI Studio / 星河社区数据集仓库用的"安全上传守卫"：上传前预检、深度数据体检、Git LFS 防护、增量同步、加密锁文件与回执、远端浏览、Dataset Card 生成与 Python SDK。**
 
----
+`aistudio-sdk` 解决"怎么上传"，本项目解决"**绝不静默上传坏文件或 LFS Pointer，绝不无授权删除远端数据，大目录也能并发预检、按规则过滤、断点续传并生成可复现加密锁文件**"。
 
-## TL;DR & 快速开始
+## 为什么不是官方 `aistudio-sdk`
 
-### 一键复制给 AI 自动安装
+| 能力 | `aistudio-sdk` | `aistudio-dataset-guard` |
+| :--- | :---: | :---: |
+| 基础数据集上传 | ✅ | ✅ |
+| Git LFS 规则检测与受控修改（含失败回滚） | ❌ | ✅ |
+| 深度数据体检（`check --deep`：空文件/UTF-8/JSONL 断行/大文件） | ❌ | ✅ |
+| 增量同步与断点续传（`--skip-unchanged` / `sync` 计划） | ❌ | ✅ |
+| 项目级配置（`.aistudio-guard.toml`）与 `.guardignore` 过滤 | ❌ | ✅ |
+| 可复现数据集锁文件（`lock`）与上传加密回执（`--receipt`） | ❌ | ✅ |
+| 连接池复用、`Retry-After` 限流退避与并发预检/校验（`--workers`） | ❌ | ✅ |
+| 本地快照防 TOCTOU + Manifest SHA-256 授权清理 + Python SDK | ❌ | ✅ |
 
-直接复制以下提示词发给 **Codex / Claude Code / Antigravity / Cursor / Qoder CLI**，即可自动安装 Skill、依赖并运行离线单测：
+## 安装
 
-```text
-请帮我在本机安装并验证 Codex Skill YOIMIYA66/aistudio-real-file-upload-skill：
-
-1. 将 `https://github.com/YOIMIYA66/aistudio-real-file-upload-skill.git` 克隆到 Codex Skills 目录：
-   - Windows：`"$env:USERPROFILE\.codex\skills\aistudio-real-file-upload-skill"`
-   - macOS / Linux：`~/.codex/skills/aistudio-real-file-upload-skill`
-   （如果目录已存在，先询问我是更新还是跳过。）
-2. 检查并安装唯一运行依赖 `requests`（`pip install requests`）。
-3. 在该目录运行离线单元测试：`python -B -m unittest discover -s scripts -p "test_upload*.py"`，确认全部通过。
-4. 安全边界：所有测试均为本地离线模拟，绝不索取或写入我的 `AISTUDIO_ACCESS_TOKEN`，也不要对远端仓库执行任何上传或删除操作；完成后提醒我使用时仅通过环境变量设置 `AISTUDIO_ACCESS_TOKEN`。
+```bash
+pipx install aistudio-dataset-guard      # 推荐：隔离环境
+# 或
+pip install aistudio-dataset-guard
 ```
 
-### 1. 安装 Skill 与依赖
+安装后得到两个等价命令：`aistudio-dataset-guard`（主）与 `aistudio-guard`（短别名），也可以 `python -m aistudio_dataset_guard`。唯一运行依赖仍是 `requests`（零多余依赖）。
 
 ```powershell
-git clone https://github.com/YOIMIYA66/aistudio-real-file-upload-skill.git "$env:USERPROFILE\.codex\skills\aistudio-real-file-upload-skill"
-pip install requests
-$env:AISTUDIO_ACCESS_TOKEN = "your_token_here"   # 仅放环境变量，切勿写入脚本或 README
+# PowerShell
+$env:AISTUDIO_ACCESS_TOKEN = "your_token_here"
 ```
 
-### 2. 上传目录或单文件并校验
-
-```powershell
-# 上传整个目录（自动检查 .gitattributes LFS 规则并执行上传后校验）
-$lfsManifest = Join-Path $env:TEMP ("aistudio-lfs-rule-change-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py `
-  --repo-id <owner>/<dataset-repo> `
-  --local-dir "D:/path/to/processed" `
-  --remove-lfs-rules `
-  --lfs-rule-manifest $lfsManifest `
-  --verify
-
-# 上传单个训练文件或 README
-python scripts/upload_real_files.py `
-  --repo-id <owner>/<dataset-repo> `
-  --local-file "D:/path/to/train.jsonl" `
-  --path-in-repo train.jsonl `
-  --remove-lfs-rules `
-  --lfs-rule-manifest $lfsManifest `
-  --verify
+```bash
+# Bash / Zsh
+export AISTUDIO_ACCESS_TOKEN="your_token_here"
 ```
 
-> 默认仅创建新文件；覆盖远端已有文件需显式传 `--overwrite-existing`（单文件可用 `--expected-remote-sha` 锁定版本）。添加 `--dry-run` 仅预览目标与确认清单，不执行远端写入。
+## 项目级配置（免重复敲参数）
 
-### 3. `.gitattributes` 两阶段确认
+在数据集仓库根目录放一个 `.aistudio-guard.toml`（或写入 `pyproject.toml` 的 `[tool.aistudio-guard]`），之后所有命令都会自动继承默认配置：
 
-若命令输出 `GITATTRIBUTES_CHANGE`，表示仅完成预览且尚未写入。人工核对规则、远端 SHA 与 `LFS_RULE_MANIFEST_SHA256` 后，使用同一份清单确认提交：
-
-```powershell
-$approvedGitAttributesSha = Read-Host "Approved .gitattributes SHA"
-$approvedLfsManifestSha256 = Read-Host "Approved LFS_RULE_MANIFEST_SHA256"
-python scripts/upload_real_files.py `
-  --repo-id <owner>/<dataset-repo> `
-  --local-file "D:/path/to/train.jsonl" `
-  --path-in-repo train.jsonl `
-  --remove-lfs-rules `
-  --confirm-lfs-rule-change `
-  --expected-gitattributes-sha $approvedGitAttributesSha `
-  --lfs-rule-manifest $lfsManifest `
-  --lfs-rule-manifest-sha256 $approvedLfsManifestSha256 `
-  --verify
+```toml
+repo_id = "Owner/my-dataset"
+branch = "master"
+workers = 8
+verify = true
+skip_unchanged = true
+ignore = ["*.tmp", ".DS_Store", "__pycache__/"]
 ```
 
----
+也支持在数据目录中放置 `.guardignore`（类似 `.gitignore` 语法）自动排除临时文件与缓存目录。
 
-## 验收标准
+## 快速开始
 
-`--verify` 会逐项验证以下 5 条硬指标：
+```bash
+# 0. 一键初始化 .aistudio-guard.toml 与 .guardignore
+aistudio-guard init ./processed --repo-id <owner>/<dataset-repo>
 
-| 检查项 | 预期结果 |
-| :--- | :--- |
-| 远端文件字节数 | 严格等于本地文件大小 |
-| `is_lfs` 标记 | `False` |
-| 文件正文首行 | 非 `version https://git-lfs.github.com/spec/v1` pointer |
-| `.gitattributes` | 不再包含目标扩展名的 LFS 过滤规则 |
-| 仓库路径格式 | 统一使用 `/` 正斜杠（杜绝 Windows `\` 路径） |
+# 1. 只读预检 + 深度数据体检（LFS Pointer/空文件/UTF-8/JSONL 断行/重复行/BOM-CRLF/CSV 列校验）
+aistudio-guard check ./processed --deep --format table --sarif report.sarif --fail-on-warning
+aistudio-guard stats ./processed --format markdown
 
-```text
-OK  lora/messages_train.jsonl  local=18426739  remote=18426739  is_lfs=False  pointer=False
-OK  .gitattributes has no LFS rules for checked extensions
-DONE  16 file(s)  <owner>/<dataset-repo>
+# 2. 自动修复 BOM / CRLF / JSONL 空行与重复行，并对超大文件流式分片
+aistudio-guard fix ./processed --dedupe-jsonl --apply
+aistudio-guard split ./processed/big.jsonl --max-mb 40 --output-dir ./processed/shards
+
+# 3. 受保护上传闭环（自动跳过未变更文件 + 断点续传状态 + 输出加密上传回执）
+aistudio-guard upload ./processed --skip-unchanged --state-file .upload-state.json --resume --verify --receipt upload-receipt.json
+
+# 3. Terraform 风格差异计划（先看 ADD / UPDATE / SKIP / REMOTE_ONLY，再 --apply）
+aistudio-guard sync ./processed --format table
+aistudio-guard sync ./processed --apply --verify --receipt sync-receipt.json
+
+# 4. 远端文件浏览（无需下载）
+aistudio-guard ls --prefix data/ --format table
+
+# 5. 生成与校验可复现数据集锁文件（dataset.lock.json）
+aistudio-guard lock ./processed --output dataset.lock.json
+aistudio-guard lock ./processed --verify dataset.lock.json
+aistudio-guard lock --verify dataset.lock.json --remote   # 零下载校验远端仓库
+
+# 6. 一键生成带真实文件清单与样本 Schema 的 Dataset Card
+aistudio-guard init-card ./processed --output ./processed/README.md
+
+# 7. 环境与仓库自检 + Shell 自动补全
+aistudio-guard doctor --repo-id <owner>/<dataset-repo>
+aistudio-guard completion bash   # 也支持 zsh / powershell
 ```
 
----
+任何子命令都可以加 `--json`：此时 **stdout 只有一份 JSON 文档**，进度与诊断全部走 stderr，且 Token 在所有通道强制脱敏。
 
-## 远端清理与两阶段安全删除
+## 子命令一览
 
-<details>
-<summary><strong>展开查看远端目录删除（<code>--delete-prefix</code>）与反斜杠历史路径清理</strong></summary>
+| 子命令 | 作用 | 写远端 |
+| --- | --- | :---: |
+| `init [dir]` | 一键生成 `.aistudio-guard.toml` 与 `.guardignore` 模板 | 否 |
+| `audit <path>` | 一站式 **0–100 发布就绪度评分**（深度体检 + 隐私扫描 + 画像），导出自包含 `--html` 交互报告与 `--sarif` | 否 |
+| `pipeline <dir>` | 声明式一键串行执行 `fix,scan,check,stats,audit,lock,card`（支持 dry-run 与 fail-fast 门禁） | 否 |
+| `check <path>` | 只读预检（LFS Pointer、`.gitattributes` 防护、远端冲突；`--deep` 深度体检） | 否 |
+| `scan <path>` | 零依赖密钥与 PII 隐私扫描（API Key/Token/邮箱/手机号/身份证校验），支持 `--redact --apply` 与 `--sarif` | 否 |
+| `stats <path>` | 零依赖 ML 数据集深度画像（记录数、重复率、CJK 感知 Token 估算、CSV 空值率，支持 `markdown`/`table`） | 否 |
+| `fix <path>` | 一键修复 UTF-8 BOM、CRLF 换行、JSONL 空行及重复行（默认预览，加 `--apply` 生效） | 否 |
+| `filter <file>` | 流式清洗 JSONL 语料（长度过滤、必需字段校验、忽略大小写/标点/空格的归一化近似去重、坏行隔离） | 否 |
+| `split <file>` | 零依赖流式分片超大 `.jsonl`/`.csv`/`.tsv`（CSV/TSV 自动保留表头） | 否 |
+| `convert <file>` | 零依赖格式互转（`CSV`/`TSV`/`JSONL`/`OpenAI chat`/`ShareGPT`） | 否 |
+| `sample <file>` | 固定随机种子的确定性抽样与一键 `train`/`val` 划分 | 否 |
+| `upload <path>` | 预检 → 快照 → 上传 → 校验，支持 `--skip-unchanged`、`--workers`、`--exclude`、`--receipt` | 是 |
+| `sync <dir>` | 对比本地与远端 Git blob SHA，输出 `ADD/UPDATE/SKIP/REMOTE_ONLY` 计划；`--apply` 执行上传 | 仅 `--apply` |
+| `pull <dest>` | 并发增量拉取远端数据集，强制拦截 LFS 指针并校验每个文件的 Git blob SHA | 否（写本地） |
+| `diff <a> <b>` | 对比任意两个本地目录或 `dataset.lock.json` 版本快照及字节增量 | 否 |
+| `ls` | 列出远端仓库文件与 Git blob SHA（支持 `--prefix` 与 `--format table`） | 否 |
+| `verify <path>` | 并发审计远端大小、`is_lfs` 标记与 `.gitattributes` | 否 |
+| `lock <dir>` | 生成或校验加密 `dataset.lock.json`（SHA-256 + Git blob SHA）检测本地漂移 | 否 |
+| `clean` | 按 manifest 预览 / 校验 / `--apply` 删除（支持 `--prefix` 与 `--backslash`） | 仅 `--apply` |
+| `init-card <dir>` | 扫描本地目录统计文件数、体积、行数与 Schema，生成标准 Dataset Card | 否 |
+| `doctor` | 解释器、依赖、配置文件、Token、端点及可选 `--repo-id` 健康自检 | 否 |
+| `completion` | 输出 `bash` / `zsh` / `powershell` 自动补全脚本 | 否 |
 
-所有远端删除均采用 **「生成唯一授权清单 + 输出 SHA-256 → 人工确认 digest 后执行」** 两阶段机制，确认阶段不会重新扫描扩大删除范围：
+## 六项安全能力
 
-### 删除整个远端目录前缀
-```powershell
-# 1. 仅预览并生成 manifest
-$prefixManifest = Join-Path $env:TEMP ("aistudio-prefix-cleanup-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py --repo-id <owner>/<dataset-repo> --delete-prefix data/ --delete-prefix-manifest $prefixManifest
+1. **上传前预检**：目标已存在、目标是目录、远端 SHA 漂移、`.gitattributes` 不作为普通上传目标——全部在写入前拦截。
+2. **Git LFS 防护**：检测 `.gitattributes` 中的 `filter=lfs` 规则（支持空格/Tab、大小写与目录前缀通配）；修改必须走“预览 → 人工确认 SHA 与 manifest digest → 确认执行”两阶段，写失败自动回滚原内容。
+3. **上传后校验**：逐文件并发核对远端字节数、`is_lfs=False`、正文不是 LFS Pointer，并复查 `.gitattributes`。
+4. **Manifest 授权清理**：删除只允许 manifest 中列出的 `path + sha`；digest 不符、仓库不符、越出授权前缀一律拒绝。
+5. **本地快照保护**：上传前绑定文件身份（dev/ino/size/mtime/ctime），读取前后二次校验，中途被替换或变成符号链接立即中止。
+6. **可审计输出**：人类可读 TAB / 表格、`--json` 机器契约、`dataset.lock.json` 加密回执，Token 在所有通道强制脱敏。
 
-# 2. 人工确认 PREFIX_MANIFEST_SHA256 后执行
-$approvedPrefixManifestSha256 = Read-Host "Approved PREFIX_MANIFEST_SHA256"
-python scripts/upload_real_files.py --repo-id <owner>/<dataset-repo> --delete-prefix data/ --confirm-delete --delete-prefix-manifest $prefixManifest --delete-prefix-manifest-sha256 $approvedPrefixManifestSha256
+## Python SDK
+
+```python
+from aistudio_dataset_guard import GuardClient
+
+# 自动读取当前目录或上级目录的 .aistudio-guard.toml
+guard = GuardClient("Owner/my-dataset", branch="master", workers=4)
+
+# 1. 本地深度体检 & 远端文件列表
+findings = guard.check("./processed", deep=True, remote=False)
+remote_files = guard.ls(prefix="data/")
+
+# 2. 增量同步计划与受保护上传（自动生成回执）
+plan = guard.plan_sync("./processed")
+uploaded = guard.upload("./processed", skip_unchanged=True, receipt_path="receipt.json")
+
+# 3. 锁文件生成与漂移校验
+guard.write_lock("./processed", "dataset.lock.json", force=True)
+drifts = guard.verify_lock("./processed", "dataset.lock.json")
 ```
 
-### 清理历史误传的 Windows 反斜杠路径
-```powershell
-# 1. 仅预览精确反斜杠路径
-$manifest = Join-Path $env:TEMP ("aistudio-backslash-cleanup-{0}.json" -f [guid]::NewGuid().ToString("N"))
-python scripts/upload_real_files.py --repo-id <owner>/<dataset-repo> --local-dir "D:/path/to/processed" --delete-backslash-paths --backslash-manifest $manifest
+## 退出码
 
-# 2. 人工确认 MANIFEST_SHA256 后执行
-$approvedManifestSha256 = Read-Host "Approved MANIFEST_SHA256"
-python scripts/upload_real_files.py --repo-id <owner>/<dataset-repo> --local-dir "D:/path/to/processed" --delete-backslash-paths --confirm-delete-backslash-paths --backslash-manifest $manifest --backslash-manifest-sha256 $approvedManifestSha256
+| 退出码 | 含义 |
+| :---: | --- |
+| `0` | 全部通过 |
+| `1` | 远端 API 或本地 IO 失败 |
+| `2` | 参数、仓库标识或环境配置错误 |
+| `10` | 预检拦截（LFS 风险、目标冲突、需要授权确认） |
+| `20` | 上传后远端校验或锁文件校验失败 |
+| `30` | 本地快照漂移（上传期间源文件被改动） |
+| `40` | Manifest SHA-256 授权校验失败 |
+
+## 旧版兼容
+
+0.1.0 之前的单脚本用法完全保留：所有旧 flag 与 TAB 输出协议不变，`scripts/upload_real_files.py` 现在是转发到同一 CLI 的薄壳。
+
+## License
+
+MIT
+
+## `pre-commit` Hook 集成
+
+在数据集仓库的 `.pre-commit-config.yaml` 中加入以下配置，即可在 `git commit` 前自动拦截 LFS 指针残留与坏数据：
+
+```yaml
+repos:
+  - repo: https://github.com/YOIMIYA66/aistudio-real-file-upload-skill
+    rev: v1.0.0rc1
+    hooks:
+      - id: aistudio-guard-check
 ```
-
-</details>
-
-<details>
-<summary><strong>展开查看背景原因（LFS pointer 陷阱）、8 条排障经验与合规提醒</strong></summary>
-
-### 为什么训练会卡在 `waiting_data` 或报文件不存在？
-AI Studio 数据集仓库的默认 `.gitattributes` 可能对 `*.jsonl` / `*.json` / `*.csv` 开启 `filter=lfs`，导致网页列表能看到文件名，但实际内容只有 100 多字节的 Git LFS pointer，从而触发 `waiting_data`、`trainDataFiles 指定的文件不存在` 或文件大小不匹配。
-
-### 关键经验总结
-1. 不要只看网页列表是否存在文件，必须核对字节数、`is_lfs` 与正文是否为 pointer。
-2. 切勿把 Token 写入命令行历史、README、Notebook 或 Git URL，仅通过环境变量注入。
-3. Windows 上传路径须强制转为正斜杠 `/`，防止生成 `lora\train.jsonl` 异常路径。
-4. 训练用大 JSONL 直接以普通文件写入，不要靠 LFS 绕过；遇路径问题可优先传根目录短文件名 `train.jsonl`。
-5. 数据集 README 应随数据同步上传（模板见 [`references/dataset_readme_template.md`](references/dataset_readme_template.md)）；涉及医疗、法律、金融等高风险数据时须声明用途限制、人工复核要求且不含未授权隐私。
-6. 任何 `.gitattributes` 改写或远端删除均须绑定唯一 manifest 与 digest，禁止确认阶段重新扫描目标。
-
-</details>
-
----
-
-## 仓库结构与本地测试
-
-```text
-aistudio-real-file-upload-skill/
-├── SKILL.md                                # Skill 权威指令
-├── agents/openai.yaml                      # Skill 元信息
-├── references/dataset_readme_template.md   # 数据集 README 模板
-└── scripts/
-    ├── upload_real_files.py                # 真实文件上传、LFS 清理与校验主脚本
-    └── test_upload_*.py                    # 5 组离线单元测试（路径/写入/并发/安全校验）
-```
-
-```powershell
-python -B -m unittest discover -s scripts -p "test_upload*.py"
-```
-
-> 单元测试全部基于模拟请求，无需真实 Token，不会向远端上传或删除任何数据。

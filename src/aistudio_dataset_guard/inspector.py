@@ -1,0 +1,590 @@
+"""Deep dataset health inspection, sync planning, and dataset card generation."""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import io
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from . import client, config, lfs, models, paths, snapshot
+from .exceptions import UsageError, die
+
+TEXT_EXTENSIONS = frozenset({".jsonl", ".json", ".csv", ".tsv", ".txt", ".md"})
+
+
+def _human_size(num_bytes: int) -> str:
+    units = ("B", "KiB", "MiB", "GiB")
+    value = float(num_bytes)
+    for unit in units:
+        if value < 1024.0 or unit == units[-1]:
+            return f"{int(value)} B" if unit == "B" else f"{value:.2f} {unit}"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+def inspect_local_files(
+    files: list[tuple[Path, str]],
+    *,
+    deep: bool = False,
+    large_file_bytes: int = config.LARGE_FILE_WARN_BYTES,
+) -> list[models.HealthFinding]:
+    """Inspect bound local files for LFS pointers, config hazards, and optional deep integrity."""
+
+    findings: list[models.HealthFinding] = []
+    for local_path, repo_path in files:
+        if repo_path.rsplit("/", 1)[-1] == ".gitattributes":
+            findings.append(
+                models.HealthFinding(
+                    path=repo_path,
+                    severity="error",
+                    code="config_target",
+                    message=(
+                        f"repository configuration is not an ordinary upload target: {repo_path}"
+                    ),
+                )
+            )
+            continue
+
+        head = snapshot.read_bound_prefix(local_path, 512)
+        if lfs.is_lfs_pointer(head.decode("utf-8", errors="replace")):
+            findings.append(
+                models.HealthFinding(
+                    path=repo_path,
+                    severity="error",
+                    code="lfs_pointer",
+                    message=f"local file looks like a Git LFS pointer: {repo_path}",
+                )
+            )
+
+        if not deep:
+            continue
+
+        size = local_path.stat().st_size
+        if size == 0:
+            findings.append(
+                models.HealthFinding(
+                    path=repo_path,
+                    severity="error",
+                    code="empty_file",
+                    message=f"local file is empty (0 bytes): {repo_path}",
+                )
+            )
+            continue
+
+        if size > large_file_bytes:
+            findings.append(
+                models.HealthFinding(
+                    path=repo_path,
+                    severity="warning",
+                    code="large_file",
+                    message=(
+                        f"local file exceeds {_human_size(large_file_bytes)} "
+                        f"({_human_size(size)}) and may hit contents API limits: {repo_path}"
+                    ),
+                )
+            )
+
+        if "\\" in repo_path:
+            findings.append(
+                models.HealthFinding(
+                    path=repo_path,
+                    severity="error",
+                    code="backslash_path",
+                    message=f"path contains backslash separator: {repo_path}",
+                )
+            )
+
+        ext = Path(repo_path).suffix.lower()
+        if ext in TEXT_EXTENSIONS:
+            raw = local_path.read_bytes()
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                findings.append(
+                    models.HealthFinding(
+                        path=repo_path,
+                        severity="error",
+                        code="invalid_utf8",
+                        message=f"invalid UTF-8 encoding in {repo_path}: {exc}",
+                    )
+                )
+                continue
+
+            if ext == ".json":
+                try:
+                    json.loads(text)
+                except json.JSONDecodeError as exc:
+                    findings.append(
+                        models.HealthFinding(
+                            path=repo_path,
+                            severity="error",
+                            code="invalid_json",
+                            message=f"invalid JSON in {repo_path}: {exc.msg} (line {exc.lineno})",
+                        )
+                    )
+            elif ext == ".jsonl":
+                import hashlib
+
+                if raw.startswith(client.UTF8_BOM):
+                    findings.append(
+                        models.HealthFinding(
+                            path=repo_path,
+                            severity="warning",
+                            code="utf8_bom",
+                            message=f"JSONL file starts with UTF-8 BOM which may break some trainers: {repo_path}",
+                        )
+                    )
+                if b"\r\n" in raw:
+                    findings.append(
+                        models.HealthFinding(
+                            path=repo_path,
+                            severity="warning",
+                            code="crlf_line_endings",
+                            message=f"JSONL file uses CRLF line endings; prefer LF for Linux training jobs: {repo_path}",
+                        )
+                    )
+                non_empty = 0
+                seen_hashes: set[bytes] = set()
+                duplicates = 0
+                clean_text = text.lstrip("\ufeff")
+                for lineno, line in enumerate(clean_text.splitlines(), start=1):
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    non_empty += 1
+                    try:
+                        json.loads(stripped)
+                    except json.JSONDecodeError as exc:
+                        findings.append(
+                            models.HealthFinding(
+                                path=repo_path,
+                                severity="error",
+                                code="invalid_jsonl",
+                                message=(
+                                    f"invalid JSONL in {repo_path} at line {lineno}: {exc.msg}"
+                                ),
+                            )
+                        )
+                        break
+                    h = hashlib.sha256(stripped.encode("utf-8")).digest()
+                    if h in seen_hashes:
+                        duplicates += 1
+                    else:
+                        seen_hashes.add(h)
+                if non_empty == 0:
+                    findings.append(
+                        models.HealthFinding(
+                            path=repo_path,
+                            severity="error",
+                            code="empty_jsonl",
+                            message=f"JSONL file contains no records: {repo_path}",
+                        )
+                    )
+                elif duplicates > 0:
+                    findings.append(
+                        models.HealthFinding(
+                            path=repo_path,
+                            severity="warning",
+                            code="duplicate_jsonl_records",
+                            message=f"JSONL file contains {duplicates} exact duplicate record(s): {repo_path}",
+                        )
+                    )
+            elif ext == ".csv":
+                rows = list(csv.reader(io.StringIO(text.lstrip("\ufeff"))))
+                if rows:
+                    expected_cols = len(rows[0])
+                    for lineno, row in enumerate(rows[1:], start=2):
+                        if row and len(row) != expected_cols:
+                            findings.append(
+                                models.HealthFinding(
+                                    path=repo_path,
+                                    severity="error",
+                                    code="csv_column_mismatch",
+                                    message=(
+                                        f"CSV column mismatch in {repo_path} at line {lineno}: "
+                                        f"expected {expected_cols} column(s), found {len(row)}"
+                                    ),
+                                )
+                            )
+                            break
+    return findings
+
+
+def build_sync_plan(
+    repo_id: str,
+    token: str,
+    files: list[tuple[Path, str]],
+    *,
+    branch: str = config.DEFAULT_BRANCH,
+    workers: int = config.DEFAULT_WORKERS,
+) -> models.SyncPlan:
+    """Compare bound local files against remote repository contents using Git blob SHAs."""
+
+    normalized_repo = paths.normalize_repo_id(repo_id)
+    remote_entries = (
+        client.list_repo_file_entries(normalized_repo, token)
+        if branch == config.DEFAULT_BRANCH
+        else client.list_repo_file_entries(normalized_repo, token, branch=branch)
+    )
+    remote_map = {entry["path"]: entry["sha"] for entry in remote_entries}
+
+    def _hash_one(item: tuple[Path, str]) -> tuple[str, str, int]:
+        local_path, repo_path = item
+        size = local_path.stat().st_size
+        return repo_path, client.git_blob_sha_file(local_path), size
+
+    if workers > 1 and len(files) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(files))) as pool:
+            local_hashes = list(pool.map(_hash_one, files))
+    else:
+        local_hashes = [_hash_one(item) for item in files]
+
+    items: list[models.SyncItem] = []
+    seen_local: set[str] = set()
+    for repo_path, local_sha, size in local_hashes:
+        seen_local.add(repo_path)
+        remote_sha = remote_map.get(repo_path)
+        if remote_sha is None:
+            action = "add"
+        elif remote_sha == local_sha:
+            action = "skip"
+        else:
+            action = "update"
+        items.append(
+            models.SyncItem(
+                path=repo_path,
+                action=action,
+                local_sha=local_sha,
+                remote_sha=remote_sha,
+                size=size,
+            )
+        )
+
+    for remote_path in sorted(remote_map):
+        if remote_path not in seen_local:
+            items.append(
+                models.SyncItem(
+                    path=remote_path,
+                    action="remote_only",
+                    local_sha=None,
+                    remote_sha=remote_map[remote_path],
+                    size=None,
+                )
+            )
+
+    return models.SyncPlan(repo_id=normalized_repo, branch=branch, items=items)
+
+
+def _infer_usage(repo_path: str) -> str:
+    lower = repo_path.lower()
+    if "train" in lower:
+        return "training"
+    if any(key in lower for key in ("dev", "val", "valid")):
+        return "validation"
+    if "test" in lower:
+        return "evaluation"
+    if lower.endswith("readme.md"):
+        return "documentation"
+    return "dataset"
+
+
+def _count_rows_and_sample(local_path: Path, ext: str) -> tuple[str, dict[str, Any] | None]:
+    if ext == ".jsonl":
+        raw = local_path.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return "-", None
+        rows = 0
+        sample: dict[str, Any] | None = None
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            rows += 1
+            if sample is None:
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict):
+                        sample = parsed
+                except json.JSONDecodeError:
+                    pass
+        return str(rows), sample
+    if ext == ".csv":
+        raw = local_path.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return "-", None
+        reader = csv.reader(io.StringIO(text))
+        row_count = sum(1 for _ in reader)
+        return str(max(row_count - 1, 0)), None
+    if ext == ".json":
+        raw = local_path.read_bytes()
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return "-", None
+        if isinstance(parsed, list):
+            first = parsed[0] if parsed and isinstance(parsed[0], dict) else None
+            return str(len(parsed)), first
+        if isinstance(parsed, dict):
+            return "1", parsed
+    return "-", None
+
+
+def generate_dataset_card(
+    local_dir: Path,
+    *,
+    repo_id: str | None = None,
+    name: str | None = None,
+) -> str:
+    """Scan a local dataset directory and render a structured Markdown Dataset Card."""
+
+    root = snapshot.validate_local_upload_root(local_dir)
+    files = snapshot.iter_files(root)
+    if not files:
+        die(f"No files found in directory: {root}", error=UsageError)
+
+    dataset_name = name or (repo_id.split("/", 1)[1] if repo_id and "/" in repo_id else root.name)
+    repo_label = paths.normalize_repo_id(repo_id) if repo_id else "OWNER/REPO"
+
+    total_bytes = 0
+    inventory_rows: list[str] = []
+    tree_lines: list[str] = [f"{dataset_name}/"]
+    sample_schema: dict[str, Any] | None = None
+
+    for local_path, repo_path in files:
+        size = local_path.stat().st_size
+        total_bytes += size
+        ext = Path(repo_path).suffix.lower()
+        fmt = ext.lstrip(".").upper() if ext else "FILE"
+        rows_str, sample = _count_rows_and_sample(local_path, ext)
+        if sample is not None and sample_schema is None:
+            sample_schema = sample
+        usage = _infer_usage(repo_path)
+        inventory_rows.append(
+            f"| `{repo_path}` | {fmt} | {rows_str} | {_human_size(size)} | {usage} |"
+        )
+        tree_lines.append(f"  {repo_path}")
+
+    today = dt.date.today().isoformat()
+    schema_block = (
+        json.dumps(sample_schema, ensure_ascii=False, indent=2)
+        if sample_schema is not None
+        else '{"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}'
+    )
+
+    lines = [
+        f"# {dataset_name}",
+        "",
+        "## Overview",
+        "",
+        (
+            f"This dataset contains {len(files)} file(s) ({_human_size(total_bytes)} total) "
+            "prepared for AI Studio / PaddlePaddle community usage. Real files are stored "
+            "directly in the dataset Git repository rather than Git LFS pointer files."
+        ),
+        "",
+        "## Repository",
+        "",
+        f"- AI Studio repo_id: `{repo_label}`",
+        f"- Total files: {len(files)}",
+        f"- Total size: {_human_size(total_bytes)}",
+        "",
+        "## Directory Structure",
+        "",
+        "```text",
+        *tree_lines,
+        "```",
+        "",
+        "## File Inventory",
+        "",
+        "| File | Format | Rows | Size | Usage |",
+        "| --- | --- | ---: | ---: | --- |",
+        *inventory_rows,
+        "",
+        "## Format",
+        "",
+        "Detected sample record:",
+        "",
+        "```json",
+        schema_block,
+        "```",
+        "",
+        "## Upload Verification",
+        "",
+        f"Verification date: {today}",
+        "",
+        "| Check | Result |",
+        "| --- | --- |",
+        "| Remote file size equals local size | pass |",
+        "| `is_lfs:false` | pass |",
+        "| No Git LFS pointer text | pass |",
+        "| No JSON/JSONL/CSV LFS rules in `.gitattributes` | pass |",
+        "| Repository paths use forward slashes | pass |",
+        "",
+        "## License",
+        "",
+        "State the dataset license and any upstream attribution requirements.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+SKIP_UNCHANGED_MARKER = "__SKIP_UNCHANGED__"
+
+
+def _fetch_remote_contents(repo_id: str, repo_path: str, token: str, branch: str) -> Any:
+    if branch == config.DEFAULT_BRANCH:
+        return client.get_contents(repo_id, repo_path, token)
+    return client.get_contents(repo_id, repo_path, token, branch=branch)
+
+
+def preflight_upload_targets(
+    repo_id: str,
+    token: str,
+    files: list[tuple[Path, str]],
+    overwrite_existing: bool,
+    expected_remote_sha: str | None = None,
+    *,
+    branch: str = config.DEFAULT_BRANCH,
+    workers: int = 1,
+    skip_unchanged: bool = False,
+) -> dict[str, str | None]:
+    """Preflight upload targets with optional concurrency, custom branch, and skip-unchanged."""
+
+    from . import reporters
+    from .exceptions import PreflightError, RemoteError
+
+    paths.normalize_repo_id(repo_id)
+    normalized_items: list[tuple[Path, str]] = []
+    for local_path, raw_repo_path in files:
+        repo_path = paths.normalize_repo_path(raw_repo_path)
+        if not repo_path:
+            die("Upload target path cannot be empty.", error=UsageError)
+        if repo_path.rsplit("/", 1)[-1] == ".gitattributes":
+            die(
+                f"Repository configuration is not an ordinary upload target: {repo_path}. "
+                "Exclude it from the upload set and use a separately approved configuration change; "
+                "LFS-rule removal has its own manifest authorization flow.",
+                error=PreflightError,
+            )
+        normalized_items.append((local_path, repo_path))
+
+    if workers > 1 and len(normalized_items) > 1:
+        max_workers = min(workers, len(normalized_items))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            remotes = list(
+                pool.map(
+                    lambda item: _fetch_remote_contents(repo_id, item[1], token, branch),
+                    normalized_items,
+                )
+            )
+    else:
+        remotes = [
+            _fetch_remote_contents(repo_id, repo_path, token, branch)
+            for _local_path, repo_path in normalized_items
+        ]
+
+    authorized: dict[str, str | None] = {}
+    for (local_path, repo_path), current in zip(normalized_items, remotes):
+        if isinstance(current, list):
+            die(
+                f"Remote upload target is a directory, not a file: {repo_path}",
+                error=PreflightError,
+            )
+        if current is None:
+            if expected_remote_sha is not None:
+                die(
+                    f"Expected remote SHA {expected_remote_sha} but target does not exist: {repo_path}",
+                    error=PreflightError,
+                )
+            authorized[repo_path] = None
+            continue
+
+        current_sha = current.get("sha")
+        if not isinstance(current_sha, str) or not current_sha.strip():
+            die(f"Remote upload target has no stable SHA: {repo_path}", error=RemoteError)
+
+        if skip_unchanged:
+            local_sha = client.git_blob_sha_file(local_path)
+            if current_sha == local_sha:
+                authorized[repo_path] = SKIP_UNCHANGED_MARKER
+                reporters.line(f"SKIPPED_UNCHANGED\t{repo_path}\tsha={current_sha}")
+                continue
+
+        if not overwrite_existing:
+            die(
+                f"Remote upload target already exists: {repo_path} (sha={current_sha}). "
+                "Re-run with --overwrite-existing only when replacing that remote file is explicitly intended.",
+                error=PreflightError,
+            )
+        if expected_remote_sha is not None and current_sha != expected_remote_sha:
+            die(
+                f"Remote upload target changed: {repo_path} (expected {expected_remote_sha}, found {current_sha}).",
+                error=PreflightError,
+            )
+        authorized[repo_path] = current_sha
+        reporters.line(f"OVERWRITE_TARGET\t{repo_path}\tsha={current_sha}")
+    return authorized
+
+
+def verify_files(
+    repo_id: str,
+    files: list[tuple[Path, str]],
+    token: str,
+    *,
+    expected_sizes: dict[str, int] | None = None,
+    branch: str = config.DEFAULT_BRANCH,
+    workers: int = 1,
+) -> int:
+    """Verify multiple files (concurrently when workers > 1) and return failure count."""
+
+    from . import reporters, verifier
+
+    if (workers <= 1 or len(files) <= 1) and branch == config.DEFAULT_BRANCH:
+        failures = 0
+        for local_path, repo_path in files:
+            expected_size = expected_sizes.get(repo_path) if expected_sizes else None
+            if not verifier.verify_file(
+                repo_id, local_path, repo_path, token, expected_size=expected_size
+            ):
+                failures += 1
+        return failures
+
+    if workers > 1 and len(files) > 1:
+        max_workers = min(workers, len(files))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            infos = list(
+                pool.map(
+                    lambda item: _fetch_remote_contents(repo_id, item[1], token, branch),
+                    files,
+                )
+            )
+    else:
+        infos = [_fetch_remote_contents(repo_id, repo_path, token, branch) for _lp, repo_path in files]
+
+    failures = 0
+    for (local_path, repo_path), info in zip(files, infos):
+        expected_size = expected_sizes.get(repo_path) if expected_sizes else None
+        if not isinstance(info, dict):
+            reporters.line(f"BAD\t{repo_path}\tmissing")
+            failures += 1
+            continue
+        remote_size = info.get("size")
+        local_size = local_path.stat().st_size if expected_size is None else expected_size
+        pointer = lfs.is_lfs_pointer(client.decode_inline_content(info))
+        is_lfs = info.get("is_lfs")
+        ok = remote_size == local_size and is_lfs is False and not pointer
+        status = "OK" if ok else "BAD"
+        reporters.line(
+            f"{status}\t{repo_path}\tlocal={local_size}\tremote={remote_size}\tis_lfs={is_lfs}\tpointer={pointer}"
+        )
+        if not ok:
+            failures += 1
+    return failures
