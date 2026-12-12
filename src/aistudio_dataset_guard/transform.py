@@ -6,8 +6,10 @@ import csv
 import hashlib
 import io
 import json
+import os
 import random
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -17,10 +19,33 @@ from .exceptions import UsageError, die
 SUPPORTED_TARGETS = frozenset({"jsonl", "csv", "tsv", "openai", "sharegpt"})
 
 
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def _read_records(input_path: Path) -> list[dict[str, Any]]:
     suffix = input_path.suffix.lower()
     raw = input_path.read_bytes()
-    text = raw.decode("utf-8-sig")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        die(f"Input file {input_path.name} is not valid UTF-8: {exc}", error=UsageError)
     if suffix == ".jsonl":
         records: list[dict[str, Any]] = []
         for idx, line in enumerate(text.splitlines(), start=1):
@@ -37,8 +62,11 @@ def _read_records(input_path: Path) -> list[dict[str, Any]]:
         return records
     if suffix in {".csv", ".tsv"}:
         delimiter = "\t" if suffix == ".tsv" else ","
-        reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
-        return [dict(row) for row in reader]
+        try:
+            reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+            return [dict(row) for row in reader]
+        except csv.Error as exc:
+            die(f"Malformed tabular file {input_path.name}: {exc}", error=UsageError)
     if suffix == ".json":
         try:
             parsed = json.loads(text)
@@ -117,6 +145,8 @@ def convert_dataset_file(
             error=UsageError,
         )
     resolved_in = snapshot.validate_local_upload_file(input_path)
+    if output_path.is_symlink():
+        die(f"Refusing to write converted output through symbolic link: {output_path}", error=UsageError)
     resolved_out = output_path.resolve()
     if resolved_out.exists() and not force:
         die(
@@ -155,7 +185,7 @@ def convert_dataset_file(
                 writer.writerow(flat)
         raw_out = buf.getvalue().encode("utf-8")
 
-    resolved_out.write_bytes(raw_out)
+    _atomic_write_bytes(resolved_out, raw_out)
     return {
         "input": str(resolved_in),
         "output": str(resolved_out),
@@ -194,6 +224,8 @@ def sample_dataset_file(
     if n is None and ratio is None and val_ratio is None:
         die("Provide --n, --ratio, or --val-ratio.", error=UsageError)
 
+    if output_path.is_symlink():
+        die(f"Refusing to write sampled output through symbolic link: {output_path}", error=UsageError)
     resolved_out = output_path.resolve()
     if resolved_out.exists() and not force:
         die(f"Refusing to overwrite existing file: {resolved_out}. Pass --force.", error=UsageError)
@@ -221,6 +253,8 @@ def sample_dataset_file(
         val_idx = set(indices[:val_count])
         train_lines = [data_lines[i] for i in range(len(data_lines)) if i not in val_idx]
         val_lines = [data_lines[i] for i in range(len(data_lines)) if i in val_idx]
+        if val_output is not None and val_output.is_symlink():
+            die(f"Refusing to write val output through symbolic link: {val_output}", error=UsageError)
         resolved_val = (
             val_output.resolve()
             if val_output is not None
@@ -228,8 +262,9 @@ def sample_dataset_file(
         )
         if resolved_val.exists() and not force:
             die(f"Refusing to overwrite existing val file: {resolved_val}. Pass --force.", error=UsageError)
+        resolved_val.parent.mkdir(parents=True, exist_ok=True)
         val_payload = (([header] if header is not None else []) + val_lines)
-        resolved_val.write_bytes(b"\n".join(val_payload) + (b"\n" if val_payload else b""))
+        _atomic_write_bytes(resolved_val, b"\n".join(val_payload) + (b"\n" if val_payload else b""))
         val_written = len(val_lines)
         val_path_str = str(resolved_val)
         selected_lines = train_lines
@@ -240,7 +275,7 @@ def sample_dataset_file(
         selected_lines = [data_lines[i] for i in chosen]
 
     out_payload = (([header] if header is not None else []) + selected_lines)
-    resolved_out.write_bytes(b"\n".join(out_payload) + (b"\n" if out_payload else b""))
+    _atomic_write_bytes(resolved_out, b"\n".join(out_payload) + (b"\n" if out_payload else b""))
     return {
         "input": str(resolved_in),
         "output": str(resolved_out),
@@ -289,7 +324,7 @@ def filter_jsonl_file(
     drop_invalid: bool = True,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Stream-filter a JSONL LLM corpus by validity, required schema keys, text length, and normalized dedupe."""
+    """Stream-filter a JSONL LLM corpus atomically by validity, schema keys, length, and normalized dedupe."""
 
     resolved_in = snapshot.validate_local_upload_file(input_path)
     if resolved_in.suffix.lower() != ".jsonl":
@@ -301,6 +336,8 @@ def filter_jsonl_file(
     if min_chars is not None and max_chars is not None and min_chars > max_chars:
         die("--min-chars cannot exceed --max-chars.", error=UsageError)
 
+    if output_path.is_symlink():
+        die(f"Refusing to write filtered output through symbolic link: {output_path}", error=UsageError)
     resolved_out = output_path.resolve()
     if resolved_out.exists() and not force:
         die(f"Refusing to overwrite existing file: {resolved_out}. Pass --force.", error=UsageError)
@@ -315,46 +352,62 @@ def filter_jsonl_file(
     dropped_length = 0
     dropped_duplicate = 0
 
-    with resolved_in.open("rb") as src, resolved_out.open("wb") as dst:
-        for raw_line in src:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            total += 1
-            try:
-                obj = json.loads(stripped.decode("utf-8-sig"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                if drop_invalid:
-                    dropped_invalid += 1
-                    continue
-                die(f"Invalid JSONL line {total} in {resolved_in.name}.", error=UsageError)
-            if not isinstance(obj, dict):
-                if drop_invalid:
-                    dropped_invalid += 1
-                    continue
-                die(f"Expected JSON object at line {total} in {resolved_in.name}.", error=UsageError)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=resolved_out.parent,
+            prefix=f".{resolved_out.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as dst:
+            tmp_path = Path(dst.name)
+            with resolved_in.open("rb") as src:
+                for raw_line in src:
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    total += 1
+                    try:
+                        obj = json.loads(stripped.decode("utf-8-sig"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        if drop_invalid:
+                            dropped_invalid += 1
+                            continue
+                        die(f"Invalid JSONL line {total} in {resolved_in.name}.", error=UsageError)
+                    if not isinstance(obj, dict):
+                        if drop_invalid:
+                            dropped_invalid += 1
+                            continue
+                        die(f"Expected JSON object at line {total} in {resolved_in.name}.", error=UsageError)
 
-            if req_keys and not all(k in obj and obj[k] not in (None, "") for k in req_keys):
-                dropped_schema += 1
-                continue
+                    if req_keys and not all(k in obj and obj[k] not in (None, "") for k in req_keys):
+                        dropped_schema += 1
+                        continue
 
-            row_text = _extract_row_text(obj)
-            text_len = len(row_text)
-            if (min_chars is not None and text_len < min_chars) or (
-                max_chars is not None and text_len > max_chars
-            ):
-                dropped_length += 1
-                continue
+                    row_text = _extract_row_text(obj)
+                    text_len = len(row_text)
+                    if (min_chars is not None and text_len < min_chars) or (
+                        max_chars is not None and text_len > max_chars
+                    ):
+                        dropped_length += 1
+                        continue
 
-            if dedupe_normalized:
-                fp = _normalized_fingerprint(row_text)
-                if fp in seen_fps:
-                    dropped_duplicate += 1
-                    continue
-                seen_fps.add(fp)
+                    if dedupe_normalized:
+                        fp = _normalized_fingerprint(row_text)
+                        if fp in seen_fps:
+                            dropped_duplicate += 1
+                            continue
+                        seen_fps.add(fp)
 
-            dst.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-            kept += 1
+                    dst.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+                    kept += 1
+            dst.flush()
+        os.replace(tmp_path, resolved_out)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
     return {
         "input": str(resolved_in),

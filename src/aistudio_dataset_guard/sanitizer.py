@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,26 @@ TEXT_FIX_EXTENSIONS = frozenset(
 )
 UTF8_BOM = b"\xef\xbb\xbf"
 DEFAULT_SPLIT_MAX_BYTES = 45 * 1024 * 1024  # 45 MiB (safely under 50 MiB warning threshold)
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 @dataclass
@@ -50,11 +72,11 @@ def fix_dataset_files(
     dedupe_jsonl: bool = False,
     apply: bool = False,
 ) -> list[FixItem]:
-    """Inspect and optionally repair common dataset hygiene issues in-place.
+    """Inspect and optionally repair common dataset hygiene issues atomically in-place.
 
     Default ``apply=False`` performs a non-destructive dry-run preview.
     Only known text/data extensions are touched; binary files are skipped.
-    Writes use binary mode with LF line endings so Windows never re-introduces CRLF.
+    Writes use binary mode with LF line endings via atomic replace so Windows never re-introduces CRLF.
     """
 
     results: list[FixItem] = []
@@ -123,7 +145,12 @@ def fix_dataset_files(
                 applied=False,
             )
             if apply:
-                local_path.write_bytes(updated)
+                if local_path.is_symlink():
+                    die(
+                        f"Refusing to modify dataset file through symbolic link: {local_path}",
+                        error=UsageError,
+                    )
+                _atomic_write_bytes(local_path, updated)
                 item.applied = True
             results.append(item)
 
@@ -158,13 +185,21 @@ def split_dataset_file(
     if max_lines is None and max_bytes is None:
         max_bytes = DEFAULT_SPLIT_MAX_BYTES
 
+    if output_dir is not None and output_dir.is_symlink():
+        die(f"Output directory cannot be a symbolic link: {output_dir}", error=UsageError)
     target_dir = (
         output_dir.resolve()
         if output_dir is not None
         else (resolved_in.parent / f"{resolved_in.stem}_shards").resolve()
     )
     shard_prefix = (prefix or resolved_in.stem).strip()
-    if not shard_prefix or "/" in shard_prefix or "\\" in shard_prefix:
+    if (
+        not shard_prefix
+        or shard_prefix in {".", ".."}
+        or "/" in shard_prefix
+        or "\\" in shard_prefix
+        or ".." in shard_prefix
+    ):
         die(f"Invalid shard prefix: {shard_prefix!r}", error=UsageError)
 
     is_tabular = suffix in {".csv", ".tsv"}
