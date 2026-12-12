@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-import os
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import snapshot
+from . import paths, snapshot
 from .exceptions import UsageError, die
 
 TEXT_FIX_EXTENSIONS = frozenset(
@@ -19,24 +17,6 @@ UTF8_BOM = b"\xef\xbb\xbf"
 DEFAULT_SPLIT_MAX_BYTES = 45 * 1024 * 1024  # 45 MiB (safely under 50 MiB warning threshold)
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(data)
-            handle.flush()
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
 
 
 @dataclass
@@ -150,7 +130,7 @@ def fix_dataset_files(
                         f"Refusing to modify dataset file through symbolic link: {local_path}",
                         error=UsageError,
                     )
-                _atomic_write_bytes(local_path, updated)
+                paths.atomic_write_bytes(local_path, updated)
                 item.applied = True
             results.append(item)
 

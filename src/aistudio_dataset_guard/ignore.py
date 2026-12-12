@@ -288,6 +288,6 @@ def scaffold_project_files(
         "# upload_workers = 1\n"
         'ignore = ["*.tmp", ".DS_Store", "__pycache__/"]\n'
     )
-    config_path.write_text(config_text, encoding="utf-8")
-    ignore_path.write_text(DEFAULT_GUARDIGNORE_CONTENT, encoding="utf-8")
+    paths.atomic_write_bytes(config_path, config_text.encode("utf-8"))
+    paths.atomic_write_bytes(ignore_path, DEFAULT_GUARDIGNORE_CONTENT.encode("utf-8"))
     return config_path, ignore_path

@@ -1483,7 +1483,7 @@ def _cmd_init_card(rest: list[str]) -> None:
                 f"Refusing to overwrite existing file: {out_path}. Pass --force to replace it.",
                 error=PreflightError,
             )
-        out_path.write_text(card, encoding="utf-8")
+        paths.atomic_write_bytes(out_path, card.encode("utf-8"))
         reporters.line(f"CARD_WRITTEN\t{out_path}\t{len(card.encode('utf-8'))} bytes")
     else:
         if reporters.json_mode():
@@ -1984,7 +1984,7 @@ def _cmd_audit(rest: list[str]) -> None:
     if args.html:
         html_path = Path(args.html).resolve()
         html_path.parent.mkdir(parents=True, exist_ok=True)
-        html_path.write_bytes(pipeline.render_audit_html(audit).encode("utf-8"))
+        paths.atomic_write_bytes(html_path, pipeline.render_audit_html(audit).encode("utf-8"))
         reporters.line(f"AUDIT_HTML\t{html_path}")
     if args.sarif:
         doc = sarif.build_sarif_report(audit["_finding_objects"], tool_version=__version__)

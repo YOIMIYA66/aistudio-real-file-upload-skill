@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
-from . import __version__, models
+from . import __version__, models, paths
 from .exceptions import UsageError, die
 
 SARIF_SCHEMA = (
     "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json"
 )
+_LINE_PREFIX_RE = re.compile(r"^line\s+(\d+):", re.IGNORECASE)
 
 
 def build_sarif_report(
@@ -19,7 +21,7 @@ def build_sarif_report(
     *,
     tool_version: str | None = None,
 ) -> dict[str, Any]:
-    """Convert ``HealthFinding`` items into a standard SARIF 2.1.0 document."""
+    """Convert ``HealthFinding`` items into a standard SARIF 2.1.0 document with optional line regions."""
 
     rules_by_id: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
@@ -34,18 +36,20 @@ def build_sarif_report(
                 "shortDescription": {"text": f"AI Studio Dataset Guard: {rule_id}"},
                 "defaultConfiguration": {"level": level},
             }
+        physical_location: dict[str, Any] = {
+            "artifactLocation": {"uri": item.path},
+        }
+        line_match = _LINE_PREFIX_RE.match(item.message.strip())
+        if line_match:
+            line_no = int(line_match.group(1))
+            if line_no >= 1:
+                physical_location["region"] = {"startLine": line_no}
         results.append(
             {
                 "ruleId": rule_id,
                 "level": level,
                 "message": {"text": item.message},
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": item.path},
-                        }
-                    }
-                ],
+                "locations": [{"physicalLocation": physical_location}],
             }
         )
 
@@ -69,11 +73,10 @@ def build_sarif_report(
 
 
 def write_sarif_report(output_path: Path, report: dict[str, Any]) -> Path:
-    """Write a SARIF 2.1.0 JSON report to ``output_path``."""
+    """Atomically write a SARIF 2.1.0 JSON report to ``output_path``."""
 
     resolved = output_path.resolve()
     if not resolved.parent.is_dir():
         die(f"SARIF output parent directory not found: {resolved.parent}", error=UsageError)
     raw = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    resolved.write_bytes(raw)
-    return resolved
+    return paths.atomic_write_bytes(output_path, raw)

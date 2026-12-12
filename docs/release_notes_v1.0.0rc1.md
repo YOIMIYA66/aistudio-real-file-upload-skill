@@ -23,7 +23,7 @@ pip install --pre aistudio-dataset-guard==1.0.0rc1
 
 ## 质量基线 / Quality Baseline
 
-- **208 passed, 2 skipped, 34 subtests passed**（本地离线测试套件）
+- **211 passed, 2 skipped, 34 subtests passed**（本地离线测试套件）
 - **91%** 总体代码覆盖率、`ruff` 0 告警、`mypy --strict` 26/26 源文件 0 错误
 
 ## 线上实测验证 / Live Verification Before `v1.0.0` GA

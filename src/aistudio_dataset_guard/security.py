@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import re
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import models
+from . import models, paths
 from .exceptions import UsageError, die
 
 TEXT_SCAN_EXTENSIONS = frozenset(
@@ -33,24 +31,6 @@ def _valid_cn_id(number: str) -> bool:
     return _CN_ID_CHECK[total % 11] == number[17].upper()
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(data)
-            handle.flush()
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -203,7 +183,7 @@ def scan_dataset_files(
 
                 updated_text = rule.pattern.sub(_repl, updated_text)
             if apply:
-                _atomic_write_bytes(
+                paths.atomic_write_bytes(
                     local_path,
                     updated_text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8"),
                 )

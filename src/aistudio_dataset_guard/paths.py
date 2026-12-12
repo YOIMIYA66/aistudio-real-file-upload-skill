@@ -1,10 +1,13 @@
-"""Repository identifier and repository-path validation."""
+"""Repository identifier, repository-path validation, and atomic symlink-safe file I/O."""
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
+from pathlib import Path
 
-from .exceptions import UsageError, die
+from .exceptions import GuardError, UsageError, die
 
 REPO_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -74,3 +77,40 @@ def normalize_repo_prefix(path: str) -> str:
 
 def validate_exact_repo_path(path: str) -> str:
     return _validate_repo_path_text(path, exact=True)
+
+
+def atomic_write_bytes(
+    target: Path,
+    data: bytes,
+    *,
+    reject_symlink: bool = True,
+    error: type[GuardError] = UsageError,
+) -> Path:
+    """Write ``data`` to ``target`` atomically via same-directory temp file + ``os.replace``.
+
+    Rejects symbolic links by default to prevent symlink-clobbering attacks.
+    """
+
+    if reject_symlink and target.is_symlink():
+        die(f"Refusing to write file through symbolic link: {target}", error=error)
+    resolved = target.resolve()
+    if not resolved.parent.is_dir():
+        die(f"Output parent directory not found: {resolved.parent}", error=UsageError)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=resolved.parent,
+            prefix=f".{resolved.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+        os.replace(tmp_path, resolved)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+    return resolved

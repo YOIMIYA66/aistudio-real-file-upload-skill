@@ -5,8 +5,6 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-import os
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -19,26 +17,6 @@ STATE_SCHEMA = 1
 DEFAULT_STATE_FILENAME = ".aistudio-guard-state.json"
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    """Write ``data`` to ``target`` via same-directory temp file + ``os.replace``."""
-
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(data)
-            handle.flush()
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -155,7 +133,7 @@ def write_receipt(
             error=UsageError,
         )
     raw = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    _atomic_write_bytes(resolved, raw)
+    paths.atomic_write_bytes(resolved, raw)
     return resolved, sha256_bytes(raw)
 
 
@@ -338,7 +316,7 @@ def save_upload_state(state_path: Path, state: dict[str, Any]) -> Path:
         die(f"State file parent directory not found: {resolved.parent}", error=UsageError)
     state["updatedAt"] = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
     raw = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    _atomic_write_bytes(resolved, raw)
+    paths.atomic_write_bytes(resolved, raw)
     return resolved
 
 

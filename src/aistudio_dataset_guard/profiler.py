@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import io
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -47,13 +47,15 @@ def _profile_jsonl(path: Path) -> dict[str, Any]:
                 continue
             total_lines += 1
             stripped = raw.strip()
+            if total_lines == 1 and stripped.startswith(b"\xef\xbb\xbf"):
+                stripped = stripped[3:]
             digest = hashlib.sha256(stripped).hexdigest()
             if digest in seen_hashes:
                 duplicates += 1
             else:
                 seen_hashes.add(digest)
             try:
-                obj = json.loads(stripped.decode("utf-8"))
+                obj = json.loads(stripped.decode("utf-8-sig"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 invalid_records += 1
                 continue
@@ -101,26 +103,30 @@ def _profile_jsonl(path: Path) -> dict[str, Any]:
 
 
 def _profile_tabular(path: Path, delimiter: str) -> dict[str, Any]:
-    raw = path.read_bytes()
-    text = raw.decode("utf-8-sig", errors="replace")
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    """Stream-profile a CSV/TSV file in O(1) memory without reading the full file into RAM."""
+
     headers: list[str] = []
     rows = 0
     empty_cells: Counter[int] = Counter()
     mismatched_rows = 0
 
-    for idx, row in enumerate(reader):
-        if idx == 0:
-            headers = row
-            continue
-        if not any(cell.strip() for cell in row):
-            continue
-        rows += 1
-        if len(row) != len(headers):
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        reader = csv.reader(fh, delimiter=delimiter)
+        try:
+            for idx, row in enumerate(reader):
+                if idx == 0:
+                    headers = row
+                    continue
+                if not any(cell.strip() for cell in row):
+                    continue
+                rows += 1
+                if len(row) != len(headers):
+                    mismatched_rows += 1
+                for col_i, cell in enumerate(row[: len(headers)]):
+                    if not cell.strip():
+                        empty_cells[col_i] += 1
+        except csv.Error:
             mismatched_rows += 1
-        for col_i, cell in enumerate(row[: len(headers)]):
-            if not cell.strip():
-                empty_cells[col_i] += 1
 
     columns = [
         {
@@ -139,37 +145,50 @@ def _profile_tabular(path: Path, delimiter: str) -> dict[str, Any]:
     }
 
 
-def profile_dataset(files: list[tuple[Path, str]]) -> dict[str, Any]:
-    """Compute a comprehensive ML dataset profile across ``files``."""
+def profile_dataset(files: list[tuple[Path, str]], *, workers: int = 1) -> dict[str, Any]:
+    """Compute a comprehensive ML dataset profile across ``files`` (optionally parallelized)."""
+
+    ordered = sorted(files, key=lambda item: item[1])
+
+    def _profile_one(item: tuple[Path, str]) -> dict[str, Any]:
+        local_path, repo_path = item
+        size = local_path.stat().st_size
+        suffix = local_path.suffix.lower() or "(none)"
+        entry: dict[str, Any] = {"path": repo_path, "bytes": size, "extension": suffix}
+        if suffix == ".jsonl":
+            entry["profile"] = _profile_jsonl(local_path)
+        elif suffix in {".csv", ".tsv"}:
+            entry["profile"] = _profile_tabular(local_path, "\t" if suffix == ".tsv" else ",")
+        return entry
+
+    if workers > 1 and len(ordered) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
+            file_profiles = list(pool.map(_profile_one, ordered))
+    else:
+        file_profiles = [_profile_one(item) for item in ordered]
 
     total_bytes = 0
     ext_counts: Counter[str] = Counter()
     ext_bytes: Counter[str] = Counter()
-    file_profiles: list[dict[str, Any]] = []
     total_jsonl_records = 0
     total_jsonl_dupes = 0
     total_est_tokens = 0
     total_tabular_rows = 0
 
-    for local_path, repo_path in sorted(files, key=lambda item: item[1]):
-        size = local_path.stat().st_size
+    for entry in file_profiles:
+        size = int(entry["bytes"])
+        suffix = str(entry["extension"])
         total_bytes += size
-        suffix = local_path.suffix.lower() or "(none)"
         ext_counts[suffix] += 1
         ext_bytes[suffix] += size
-
-        entry: dict[str, Any] = {"path": repo_path, "bytes": size, "extension": suffix}
-        if suffix == ".jsonl":
-            detail = _profile_jsonl(local_path)
-            entry["profile"] = detail
-            total_jsonl_records += int(detail["records"])
-            total_jsonl_dupes += int(detail["duplicates"])
-            total_est_tokens += int(detail["estimatedTokens"])
-        elif suffix in {".csv", ".tsv"}:
-            detail = _profile_tabular(local_path, "\t" if suffix == ".tsv" else ",")
-            entry["profile"] = detail
-            total_tabular_rows += int(detail["rows"])
-        file_profiles.append(entry)
+        detail = entry.get("profile")
+        if isinstance(detail, dict):
+            if detail.get("format") == "jsonl":
+                total_jsonl_records += int(detail["records"])
+                total_jsonl_dupes += int(detail["duplicates"])
+                total_est_tokens += int(detail["estimatedTokens"])
+            else:
+                total_tabular_rows += int(detail["rows"])
 
     extensions = [
         {

@@ -13,30 +13,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import snapshot
+from . import paths, snapshot
 from .exceptions import UsageError, die
 
 SUPPORTED_TARGETS = frozenset({"jsonl", "csv", "tsv", "openai", "sharegpt"})
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(data)
-            handle.flush()
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
 
 
 def _read_records(input_path: Path) -> list[dict[str, Any]]:
@@ -185,7 +167,7 @@ def convert_dataset_file(
                 writer.writerow(flat)
         raw_out = buf.getvalue().encode("utf-8")
 
-    _atomic_write_bytes(resolved_out, raw_out)
+    paths.atomic_write_bytes(resolved_out, raw_out)
     return {
         "input": str(resolved_in),
         "output": str(resolved_out),
@@ -264,7 +246,7 @@ def sample_dataset_file(
             die(f"Refusing to overwrite existing val file: {resolved_val}. Pass --force.", error=UsageError)
         resolved_val.parent.mkdir(parents=True, exist_ok=True)
         val_payload = (([header] if header is not None else []) + val_lines)
-        _atomic_write_bytes(resolved_val, b"\n".join(val_payload) + (b"\n" if val_payload else b""))
+        paths.atomic_write_bytes(resolved_val, b"\n".join(val_payload) + (b"\n" if val_payload else b""))
         val_written = len(val_lines)
         val_path_str = str(resolved_val)
         selected_lines = train_lines
@@ -275,7 +257,7 @@ def sample_dataset_file(
         selected_lines = [data_lines[i] for i in chosen]
 
     out_payload = (([header] if header is not None else []) + selected_lines)
-    _atomic_write_bytes(resolved_out, b"\n".join(out_payload) + (b"\n" if out_payload else b""))
+    paths.atomic_write_bytes(resolved_out, b"\n".join(out_payload) + (b"\n" if out_payload else b""))
     return {
         "input": str(resolved_in),
         "output": str(resolved_out),

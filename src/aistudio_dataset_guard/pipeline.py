@@ -12,6 +12,7 @@ from . import (
     formatting,
     inspector,
     models,
+    paths,
     profiler,
     receipt,
     sanitizer,
@@ -76,7 +77,7 @@ def compute_readiness_audit(files: list[tuple[Path, str]]) -> dict[str, Any]:
 
 
 def render_audit_html(audit: dict[str, Any], *, title: str = "AI Studio Dataset Readiness Report") -> str:
-    """Render a zero-dependency, self-contained HTML audit report."""
+    """Render a zero-dependency, CSP-hardened self-contained HTML audit report."""
 
     score = int(audit["score"])
     grade = str(audit["grade"])
@@ -107,6 +108,7 @@ def render_audit_html(audit: dict[str, Any], *, title: str = "AI Studio Dataset 
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
 <title>{html.escape(title)}</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }}
@@ -233,7 +235,7 @@ def run_local_pipeline(
             audit = compute_readiness_audit(active_files)
             detail = f"score={audit['score']}/100 grade={audit['grade']}"
             if html_output is not None:
-                html_output.resolve().write_bytes(render_audit_html(audit).encode("utf-8"))
+                paths.atomic_write_bytes(html_output, render_audit_html(audit).encode("utf-8"))
             if sarif_output is not None:
                 doc = sarif.build_sarif_report(audit["_finding_objects"], tool_version=__version__)
                 sarif.write_sarif_report(sarif_output, doc)
@@ -254,8 +256,9 @@ def run_local_pipeline(
             target = card_output or (dataset_dir / "README.md")
             card_md = inspector.generate_dataset_card(dataset_dir, repo_id=repo_id)
             if apply:
-                target.resolve().write_bytes(card_md.encode("utf-8"))
-                detail = f"wrote {target.name} ({len(card_md.encode('utf-8'))} bytes)"
+                card_bytes = card_md.encode("utf-8")
+                paths.atomic_write_bytes(target, card_bytes)
+                detail = f"wrote {target.name} ({len(card_bytes)} bytes)"
             else:
                 detail = f"dry-run would write {target.name}"
 
