@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,15 @@ PREFIX_MANIFEST_SCHEMA = 1
 LFS_RULE_MANIFEST_SCHEMA = 2
 
 
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+
+
 def _write_manifest(manifest_path: Path, payload: dict[str, Any], label: str) -> tuple[Path, str]:
+    if manifest_path.is_symlink():
+        die(
+            f"Refusing to write {label} manifest through a symbolic link: {manifest_path}",
+            error=ManifestAuthError,
+        )
     resolved = manifest_path.resolve()
     if not resolved.parent.is_dir():
         die(f"Manifest parent directory not found: {resolved.parent}", error=UsageError)
@@ -52,6 +61,11 @@ def _write_manifest(manifest_path: Path, payload: dict[str, Any], label: str) ->
 def _load_manifest_payload(
     manifest_path: Path, expected_sha256: str, digest_flag: str, label: str
 ) -> dict[str, Any]:
+    if manifest_path.is_symlink():
+        die(
+            f"Refusing to load {label} manifest from a symbolic link: {manifest_path}",
+            error=ManifestAuthError,
+        )
     resolved = manifest_path.resolve()
     if not resolved.is_file():
         die(f"{label} manifest not found: {resolved}", error=UsageError)
@@ -61,11 +75,17 @@ def _load_manifest_payload(
     ):
         die(f"{digest_flag} must be exactly 64 hexadecimal characters.", error=ManifestAuthError)
     try:
+        size = resolved.stat().st_size
+        if size > MAX_MANIFEST_BYTES:
+            die(
+                f"{label} manifest exceeds maximum allowed size ({MAX_MANIFEST_BYTES} bytes).",
+                error=ManifestAuthError,
+            )
         manifest_bytes = resolved.read_bytes()
     except OSError as exc:
         die(f"Unable to read {label} manifest: {exc}", error=UsageError)
     actual_digest = hashlib.sha256(manifest_bytes).hexdigest()
-    if actual_digest != normalized_digest:
+    if not hmac.compare_digest(actual_digest, normalized_digest):
         die(
             f"{label} manifest digest mismatch: expected {normalized_digest}, found {actual_digest}.",
             error=ManifestAuthError,

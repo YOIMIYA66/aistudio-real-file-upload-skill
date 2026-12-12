@@ -18,7 +18,8 @@ from .exceptions import (
 
 
 def is_lfs_pointer(text: str) -> bool:
-    return text.startswith("version https://git-lfs.github.com/spec/v1") and "\noid sha256:" in text
+    cleaned = text.lstrip("\ufeff")
+    return cleaned.startswith("version https://git-lfs.github.com/spec/v1") and "\noid sha256:" in cleaned
 
 
 def line_matches_lfs_extensions(line_body: str, extensions: set[str]) -> bool:
@@ -161,8 +162,16 @@ def remove_lfs_rules(
             "chore: store dataset text files as plain files",
             branch=branch,
         )
-    except BaseException:
-        _restore_gitattributes(repo_id, token, _raw_bytes, branch=branch)
+    except BaseException as exc:
+        if isinstance(exc, RemoteError) and any(
+            code in str(exc) for code in ("HTTP 409", "HTTP 422")
+        ):
+            reporters.note(
+                "Skipped .gitattributes rollback after remote conflict (HTTP 409/422) "
+                "to avoid overwriting concurrent changes."
+            )
+        else:
+            _restore_gitattributes(repo_id, token, _raw_bytes, branch=branch)
         raise
     return removed
 

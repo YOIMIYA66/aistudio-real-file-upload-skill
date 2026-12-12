@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import datetime as dt
+import email.utils
 import hashlib
+import math
 import sys
 import threading
 import time
@@ -83,7 +86,7 @@ def git_blob_sha(data: bytes) -> str:
 
 
 def _parse_retry_after(resp: Any) -> float | None:
-    """Parse numeric HTTP Retry-After header, capped to MAX_RETRY_AFTER_SECONDS."""
+    """Parse numeric or RFC 7231 HTTP-date Retry-After header, capped to MAX_RETRY_AFTER_SECONDS."""
 
     headers = getattr(resp, "headers", None)
     if not headers or not hasattr(headers, "get"):
@@ -91,11 +94,20 @@ def _parse_retry_after(resp: Any) -> float | None:
     raw = headers.get("Retry-After")
     if raw is None:
         return None
-    try:
-        seconds = float(str(raw).strip())
-    except ValueError:
+    text = str(raw).strip()
+    if not text:
         return None
-    if seconds < 0:
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            retry_dt = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+        if retry_dt.tzinfo is None:
+            retry_dt = retry_dt.replace(tzinfo=dt.timezone.utc)
+        seconds = (retry_dt - dt.datetime.now(dt.timezone.utc)).total_seconds()
+    if not math.isfinite(seconds) or seconds < 0:
         return None
     return min(seconds, MAX_RETRY_AFTER_SECONDS)
 
@@ -166,9 +178,15 @@ def request_json(
     if resp.status_code >= 400:
         die(f"{method} {url} failed: HTTP {resp.status_code}: {resp.text[:500]}", error=RemoteError)
     try:
-        return cast(dict[str, Any], resp.json())
+        parsed = resp.json()
     except ValueError as exc:
         die(f"{method} {url} returned invalid JSON: {exc}", error=RemoteError)
+    if not isinstance(parsed, dict):
+        die(
+            f"{method} {url} returned unexpected JSON payload type: {type(parsed).__name__}",
+            error=RemoteError,
+        )
+    return cast(dict[str, Any], parsed)
 
 
 def _get_with_retry(
@@ -266,19 +284,34 @@ def list_repo_file_entries(
     *,
     branch: str = config.DEFAULT_BRANCH,
     base_url: str | None = None,
+    _visited_dirs: set[str] | None = None,
 ) -> list[dict[str, str]]:
+    visited = set() if _visited_dirs is None else _visited_dirs
+    current_dir = paths.normalize_repo_path(path) if path else ""
+    visited.add(current_dir)
     info = get_contents(repo_id, path, token, branch=branch, base_url=base_url)
     if not info:
         return []
     items = info if isinstance(info, list) else [info]
     result: list[dict[str, str]] = []
     for item in items:
+        if not isinstance(item, dict):
+            continue
         item_path = paths.normalize_repo_path(item.get("path") or item.get("name") or "")
         if not item_path:
             continue
         if item.get("type") == "dir":
+            if item_path in visited:
+                continue
             result.extend(
-                list_repo_file_entries(repo_id, token, item_path, branch=branch, base_url=base_url)
+                list_repo_file_entries(
+                    repo_id,
+                    token,
+                    item_path,
+                    branch=branch,
+                    base_url=base_url,
+                    _visited_dirs=visited,
+                )
             )
             continue
         sha = item.get("sha")
