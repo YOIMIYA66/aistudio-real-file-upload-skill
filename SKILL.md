@@ -192,3 +192,17 @@ When creating a dataset README, include:
 - exact upload verification summary
 
 Use [`references/dataset_readme_template.md`](references/dataset_readme_template.md) when drafting README files.
+
+## Packaged CLI Subcommands (0.1.0+)
+
+When `aistudio-dataset-guard` is installed, prefer these guarded subcommands (all support `--json` for machine-readable stdout and inherit defaults from `.aistudio-guard.toml` / `.guardignore`):
+
+- `aistudio-guard init [dir] --repo-id OWNER/REPO` — scaffold `.aistudio-guard.toml` and `.guardignore`.
+- `aistudio-guard check <path> --deep --format table` — read-only preflight (LFS pointers, `.gitattributes` hazard, empty files, UTF-8, JSON/JSONL syntax & duplicates, BOM/CRLF, CSV column consistency, optional remote conflicts).
+- `aistudio-guard upload <path> --skip-unchanged --verify --receipt receipt.json` — guarded upload with Git blob SHA deduplication and cryptographic receipt.
+- `aistudio-guard sync <dir> [--apply --verify]` — Terraform-style `ADD / UPDATE / SKIP / REMOTE_ONLY` diff plan (never deletes remote-only files).
+- `aistudio-guard ls [--prefix data/] [--format table]` — inspect remote files and Git blob SHAs without downloading.
+- `aistudio-guard lock <dir> --output dataset.lock.json` / `aistudio-guard lock --verify dataset.lock.json --remote` — create or verify cryptographic dataset lockfiles locally or against the remote repository without downloading.
+- `aistudio-guard init-card <dir> --output README.md` — generate a Dataset Card with real file inventory and sample schema.
+- `aistudio-guard doctor [--repo-id OWNER/REPO]` — check Python, `requests`, config, token, endpoint, and optional repo `.gitattributes` status.
+- `aistudio-guard completion bash|zsh|powershell` — emit shell completion scripts.

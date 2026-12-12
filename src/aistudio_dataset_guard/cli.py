@@ -38,6 +38,7 @@ from .exceptions import (
 local_sources = snapshot
 
 SUBCOMMANDS = (
+    "init",
     "check",
     "upload",
     "verify",
@@ -57,6 +58,7 @@ usage: aistudio-guard [--json] [--version] <command> [options]
 Safety-first dataset upload guard for Baidu AI Studio dataset repositories.
 
 commands:
+  init        Scaffold .aistudio-guard.toml and .guardignore in a dataset directory
   check       Read-only preflight (LFS pointers, optional --deep health check, remote conflicts)
   upload      Preflight, snapshot, upload (--skip-unchanged / --workers / --receipt) and verify
   verify      Post-hoc concurrent audit of remote file sizes, is_lfs flags and .gitattributes
@@ -992,17 +994,50 @@ def _cmd_ls(rest: list[str]) -> None:
             reporters.line(f"LS_FILE\t{entry['path']}\tsha={entry['sha']}")
 
 
+def _cmd_init(rest: list[str]) -> None:
+    """Scaffold .aistudio-guard.toml and .guardignore in a dataset directory."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard init",
+        description="Create starter .aistudio-guard.toml and .guardignore files.",
+    )
+    parser.add_argument("path", nargs="?", default=".", help="Target directory (default: current directory)")
+    parser.add_argument("--repo-id", required=True, help="AI Studio dataset repo_id (Owner/repo)")
+    parser.add_argument("--branch", default=config.default_branch())
+    parser.add_argument("--workers", type=int, default=config.DEFAULT_WORKERS)
+    parser.add_argument("--force", action="store_true", help="Overwrite existing config files")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    cfg_path, ignore_path = ignore.scaffold_project_files(
+        Path(args.path),
+        repo_id=args.repo_id,
+        branch=args.branch,
+        workers=args.workers,
+        force=args.force,
+    )
+    reporters.line(f"INIT_CONFIG\t{cfg_path}")
+    reporters.line(f"INIT_IGNORE\t{ignore_path}")
+
+
 def _cmd_lock(rest: list[str]) -> None:
-    """Generate or verify a cryptographic dataset.lock.json for reproducible datasets."""
+    """Generate or verify a cryptographic dataset.lock.json (locally or against remote repo)."""
 
     parser = argparse.ArgumentParser(
         prog="aistudio-guard lock",
         description="Create or verify a cryptographic dataset.lock.json file.",
     )
-    parser.add_argument("path", help="Local dataset directory")
+    parser.add_argument("path", nargs="?", help="Local dataset directory (optional when using --verify --remote)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--output", help="Write a new dataset.lock.json to this path")
-    mode.add_argument("--verify", help="Verify local directory against this existing lockfile")
+    mode.add_argument("--verify", help="Verify local directory (or remote repo with --remote) against this lockfile")
+    parser.add_argument(
+        "--remote",
+        action="store_true",
+        help="Verify remote AI Studio repository Git blob SHAs against --verify lockfile without downloading",
+    )
     parser.add_argument("--repo-id")
     parser.add_argument("--branch")
     parser.add_argument("--exclude", action="append", default=[])
@@ -1012,7 +1047,31 @@ def _cmd_lock(rest: list[str]) -> None:
     if args.json:
         reporters.set_json_mode(True)
 
-    proj = ignore.load_project_config(Path(args.path) if Path(args.path).exists() else None)
+    if args.remote and not args.verify:
+        die("--remote is only valid with --verify.", error=UsageError)
+
+    start_dir = Path(args.path) if args.path and Path(args.path).exists() else None
+    proj = ignore.load_project_config(start_dir)
+
+    if args.remote:
+        lock_payload = receipt.load_receipt(Path(args.verify))
+        repo_id = args.repo_id or lock_payload.get("repoId") or proj.repo_id
+        if not repo_id:
+            die("--repo-id is required when lockfile does not record repoId.", error=UsageError)
+        paths.normalize_repo_id(repo_id)
+        branch = args.branch or lock_payload.get("branch") or proj.branch or config.default_branch()
+        token = config.token_from_env()
+        drifts = receipt.verify_remote_against_lock(repo_id, token, lock_payload, branch=branch)
+        for drift in drifts:
+            reporters.line(f"LOCK_DRIFT\t{drift['kind']}\t{drift['path']}\t{drift['detail']}")
+        if drifts:
+            die(f"Remote lockfile verification detected {len(drifts)} drift(s).", error=VerificationError)
+        reporters.line(f"LOCK_REMOTE_OK\t{len(lock_payload['files'])} remote file(s) match lockfile")
+        return
+
+    if not args.path:
+        die("Provide a local dataset directory path.", error=UsageError)
+
     excludes = list(proj.ignore) + list(args.exclude or [])
     files = _collect_files(args.path, None, excludes=excludes)
 
@@ -1202,6 +1261,7 @@ def _cmd_completion(rest: list[str]) -> None:
 
 def _dispatch(name: str, rest: list[str]) -> None:
     handlers = {
+        "init": _cmd_init,
         "check": _cmd_check,
         "upload": _cmd_upload,
         "verify": _cmd_verify,

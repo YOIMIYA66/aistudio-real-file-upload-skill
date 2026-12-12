@@ -133,3 +133,57 @@ def verify_against_lock(
             drifts.append({"path": repo_path, "kind": "extra", "detail": "untracked local file"})
 
     return drifts
+
+
+def verify_remote_against_lock(
+    repo_id: str,
+    token: str,
+    lock_payload: dict[str, Any],
+    *,
+    branch: str = "master",
+) -> list[dict[str, str]]:
+    """Compare remote repository Git blob SHAs against ``lock_payload`` without downloading files."""
+
+    from . import config
+
+    normalized_repo = paths.normalize_repo_id(repo_id)
+    remote_entries = (
+        client.list_repo_file_entries(normalized_repo, token)
+        if branch == config.DEFAULT_BRANCH
+        else client.list_repo_file_entries(normalized_repo, token, branch=branch)
+    )
+    remote_map = {entry["path"]: entry["sha"] for entry in remote_entries}
+    expected: dict[str, dict[str, Any]] = {
+        entry["path"]: entry
+        for entry in lock_payload["files"]
+        if isinstance(entry, dict) and "path" in entry
+    }
+    drifts: list[dict[str, str]] = []
+
+    for repo_path in sorted(expected):
+        entry = expected[repo_path]
+        if repo_path not in remote_map:
+            drifts.append(
+                {"path": repo_path, "kind": "missing_remote", "detail": "file missing on remote"}
+            )
+            continue
+        actual_blob_sha = remote_map[repo_path]
+        if actual_blob_sha != entry.get("gitBlobSha"):
+            drifts.append(
+                {
+                    "path": repo_path,
+                    "kind": "modified_remote",
+                    "detail": f"gitBlobSha expected={entry.get('gitBlobSha')} actual={actual_blob_sha}",
+                }
+            )
+
+    for repo_path in sorted(remote_map):
+        if repo_path not in expected and repo_path != ".gitattributes":
+            drifts.append(
+                {
+                    "path": repo_path,
+                    "kind": "extra_remote",
+                    "detail": f"untracked remote file (sha={remote_map[repo_path]})",
+                }
+            )
+    return drifts

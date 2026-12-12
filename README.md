@@ -59,7 +59,10 @@ ignore = ["*.tmp", ".DS_Store", "__pycache__/"]
 ## 快速开始
 
 ```bash
-# 1. 只读预检 + 深度数据体检（支持 --format table 表格输出）
+# 0. 一键初始化 .aistudio-guard.toml 与 .guardignore
+aistudio-guard init ./processed --repo-id <owner>/<dataset-repo>
+
+# 1. 只读预检 + 深度数据体检（LFS Pointer/空文件/UTF-8/JSONL 断行/重复行/BOM-CRLF/CSV 列校验）
 aistudio-guard check ./processed --deep --format table
 
 # 2. 受保护上传闭环（自动跳过未变更文件 + 输出加密上传回执）
@@ -75,6 +78,7 @@ aistudio-guard ls --prefix data/ --format table
 # 5. 生成与校验可复现数据集锁文件（dataset.lock.json）
 aistudio-guard lock ./processed --output dataset.lock.json
 aistudio-guard lock ./processed --verify dataset.lock.json
+aistudio-guard lock --verify dataset.lock.json --remote   # 零下载校验远端仓库
 
 # 6. 一键生成带真实文件清单与样本 Schema 的 Dataset Card
 aistudio-guard init-card ./processed --output ./processed/README.md
@@ -90,6 +94,7 @@ aistudio-guard completion bash   # 也支持 zsh / powershell
 
 | 子命令 | 作用 | 写远端 |
 | --- | --- | :---: |
+| `init [dir]` | 一键生成 `.aistudio-guard.toml` 与 `.guardignore` 模板 | 否 |
 | `check <path>` | 只读预检（LFS Pointer、`.gitattributes` 防护、远端冲突；`--deep` 深度体检） | 否 |
 | `upload <path>` | 预检 → 快照 → 上传 → 校验，支持 `--skip-unchanged`、`--workers`、`--exclude`、`--receipt` | 是 |
 | `sync <dir>` | 对比本地与远端 Git blob SHA，输出 `ADD/UPDATE/SKIP/REMOTE_ONLY` 计划；`--apply` 执行上传 | 仅 `--apply` |

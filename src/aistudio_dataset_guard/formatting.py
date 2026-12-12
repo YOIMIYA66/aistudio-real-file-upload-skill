@@ -41,7 +41,7 @@ def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join(lines)
 
 
-_SUBCOMMANDS = "check upload verify sync ls clean lock init-card doctor completion"
+_SUBCOMMANDS = "init check upload verify sync ls clean lock init-card doctor completion"
 
 
 def generate_completion(shell: str) -> str:
@@ -68,6 +68,7 @@ complete -F _aistudio_guard_complete aistudio-guard aistudio-dataset-guard
 _aistudio_guard() {
     local -a commands
     commands=(
+        'init:Scaffold .aistudio-guard.toml and .guardignore'
         'check:Read-only preflight and deep dataset health check'
         'upload:Preflight, snapshot, upload and verify real files'
         'verify:Post-hoc audit of remote files and .gitattributes'

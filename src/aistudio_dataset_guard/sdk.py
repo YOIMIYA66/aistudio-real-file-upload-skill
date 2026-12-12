@@ -247,6 +247,14 @@ class GuardClient:
         payload = receipt.load_receipt(Path(lock_path))
         return receipt.verify_against_lock(files, payload, lock_file_path=Path(lock_path))
 
+    def verify_remote_lock(self, lock_path: str | Path) -> list[dict[str, Any]]:
+        """Compare remote repository Git blob SHAs against ``lock_path`` without downloading."""
+
+        payload = receipt.load_receipt(Path(lock_path))
+        return receipt.verify_remote_against_lock(
+            self.repo_id, self._token(), payload, branch=self.branch
+        )
+
     def generate_card(self, local_dir: str | Path, *, name: str | None = None) -> str:
         """Render a Markdown Dataset Card for ``local_dir``."""
 

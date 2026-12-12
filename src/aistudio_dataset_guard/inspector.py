@@ -127,13 +127,37 @@ def inspect_local_files(
                         )
                     )
             elif ext == ".jsonl":
+                import hashlib
+
+                if raw.startswith(client.UTF8_BOM):
+                    findings.append(
+                        models.HealthFinding(
+                            path=repo_path,
+                            severity="warning",
+                            code="utf8_bom",
+                            message=f"JSONL file starts with UTF-8 BOM which may break some trainers: {repo_path}",
+                        )
+                    )
+                if b"\r\n" in raw:
+                    findings.append(
+                        models.HealthFinding(
+                            path=repo_path,
+                            severity="warning",
+                            code="crlf_line_endings",
+                            message=f"JSONL file uses CRLF line endings; prefer LF for Linux training jobs: {repo_path}",
+                        )
+                    )
                 non_empty = 0
-                for lineno, line in enumerate(text.splitlines(), start=1):
-                    if not line.strip():
+                seen_hashes: set[bytes] = set()
+                duplicates = 0
+                clean_text = text.lstrip("\ufeff")
+                for lineno, line in enumerate(clean_text.splitlines(), start=1):
+                    stripped = line.strip()
+                    if not stripped:
                         continue
                     non_empty += 1
                     try:
-                        json.loads(line)
+                        json.loads(stripped)
                     except json.JSONDecodeError as exc:
                         findings.append(
                             models.HealthFinding(
@@ -146,6 +170,11 @@ def inspect_local_files(
                             )
                         )
                         break
+                    h = hashlib.sha256(stripped.encode("utf-8")).digest()
+                    if h in seen_hashes:
+                        duplicates += 1
+                    else:
+                        seen_hashes.add(h)
                 if non_empty == 0:
                     findings.append(
                         models.HealthFinding(
@@ -155,6 +184,33 @@ def inspect_local_files(
                             message=f"JSONL file contains no records: {repo_path}",
                         )
                     )
+                elif duplicates > 0:
+                    findings.append(
+                        models.HealthFinding(
+                            path=repo_path,
+                            severity="warning",
+                            code="duplicate_jsonl_records",
+                            message=f"JSONL file contains {duplicates} exact duplicate record(s): {repo_path}",
+                        )
+                    )
+            elif ext == ".csv":
+                rows = list(csv.reader(io.StringIO(text.lstrip("\ufeff"))))
+                if rows:
+                    expected_cols = len(rows[0])
+                    for lineno, row in enumerate(rows[1:], start=2):
+                        if row and len(row) != expected_cols:
+                            findings.append(
+                                models.HealthFinding(
+                                    path=repo_path,
+                                    severity="error",
+                                    code="csv_column_mismatch",
+                                    message=(
+                                        f"CSV column mismatch in {repo_path} at line {lineno}: "
+                                        f"expected {expected_cols} column(s), found {len(row)}"
+                                    ),
+                                )
+                            )
+                            break
     return findings
 
 
