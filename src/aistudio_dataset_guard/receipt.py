@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,28 @@ from .exceptions import ManifestAuthError, UsageError, die
 LOCKFILE_SCHEMA = 1
 STATE_SCHEMA = 1
 DEFAULT_STATE_FILENAME = ".aistudio-guard-state.json"
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write ``data`` to ``target`` via same-directory temp file + ``os.replace``."""
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -118,8 +142,10 @@ def build_receipt(
 def write_receipt(
     output_path: Path, receipt: dict[str, Any], *, force: bool = True
 ) -> tuple[Path, str]:
-    """Write receipt JSON to ``output_path`` and return ``(resolved_path, sha256_digest)``."""
+    """Atomically write receipt JSON to ``output_path`` and return ``(resolved_path, sha256_digest)``."""
 
+    if output_path.is_symlink():
+        die(f"Refusing to write lockfile through symbolic link: {output_path}", error=ManifestAuthError)
     resolved = output_path.resolve()
     if not resolved.parent.is_dir():
         die(f"Receipt parent directory not found: {resolved.parent}", error=UsageError)
@@ -129,13 +155,15 @@ def write_receipt(
             error=UsageError,
         )
     raw = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    resolved.write_bytes(raw)
+    _atomic_write_bytes(resolved, raw)
     return resolved, sha256_bytes(raw)
 
 
 def load_receipt(lock_path: Path) -> dict[str, Any]:
     """Load and validate a lockfile/receipt JSON document."""
 
+    if lock_path.is_symlink():
+        die(f"Refusing to read lockfile from symbolic link: {lock_path}", error=ManifestAuthError)
     resolved = lock_path.resolve()
     if not resolved.is_file():
         die(f"Lockfile not found: {resolved}", error=UsageError)
@@ -178,10 +206,10 @@ def verify_against_lock(
         if repo_path not in actual_map:
             drifts.append({"path": repo_path, "kind": "missing", "detail": "file missing locally"})
             continue
-        local_file = actual_map[repo_path]
+        local_path = actual_map[repo_path]
+        actual_size = local_path.stat().st_size
         expected_size = entry.get("size")
-        actual_size = local_file.stat().st_size
-        if isinstance(expected_size, int) and actual_size != expected_size:
+        if expected_size is not None and actual_size != int(expected_size):
             drifts.append(
                 {
                     "path": repo_path,
@@ -190,13 +218,13 @@ def verify_against_lock(
                 }
             )
             continue
-        actual_sha256 = sha256_file(local_file)
-        if actual_sha256 != entry.get("sha256"):
+        actual_sha = sha256_file(local_path)
+        if actual_sha != entry.get("sha256"):
             drifts.append(
                 {
                     "path": repo_path,
                     "kind": "modified",
-                    "detail": f"sha256 expected={entry.get('sha256')} actual={actual_sha256}",
+                    "detail": f"sha256 expected={entry.get('sha256')} actual={actual_sha}",
                 }
             )
 
@@ -266,6 +294,8 @@ def load_upload_state(
 ) -> dict[str, Any]:
     """Load an existing upload resume state file, or initialize an empty one."""
 
+    if state_path.is_symlink():
+        die(f"Refusing to read upload state from symbolic link: {state_path}", error=ManifestAuthError)
     normalized_repo = paths.normalize_repo_id(repo_id)
     base: dict[str, Any] = {
         "schemaVersion": STATE_SCHEMA,
@@ -299,14 +329,16 @@ def load_upload_state(
 
 
 def save_upload_state(state_path: Path, state: dict[str, Any]) -> Path:
-    """Persist upload resume state JSON to ``state_path``."""
+    """Atomically persist upload resume state JSON to ``state_path``."""
 
+    if state_path.is_symlink():
+        die(f"Refusing to write upload state through symbolic link: {state_path}", error=ManifestAuthError)
     resolved = state_path.resolve()
     if not resolved.parent.is_dir():
         die(f"State file parent directory not found: {resolved.parent}", error=UsageError)
     state["updatedAt"] = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
     raw = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    resolved.write_bytes(raw)
+    _atomic_write_bytes(resolved, raw)
     return resolved
 
 

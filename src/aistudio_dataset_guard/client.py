@@ -7,11 +7,12 @@ import datetime as dt
 import email.utils
 import hashlib
 import math
+import random
 import sys
 import threading
 import time
 from typing import Any, cast
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 try:
     import requests as requests
@@ -31,12 +32,85 @@ MAX_WRITE_ATTEMPTS = 3
 POOL_SIZE = 32
 BACKOFF_SECONDS = 1.0
 MAX_RETRY_AFTER_SECONDS = 30.0
+DEFAULT_CONNECT_TIMEOUT = 15
 DEFAULT_GET_TIMEOUT = 60
 DEFAULT_WRITE_TIMEOUT = 180
 
 _ORIG_REQUESTS_GET = getattr(requests, "get", None)
 _ORIG_REQUESTS_REQUEST = getattr(requests, "request", None)
 _THREAD_LOCAL = threading.local()
+
+
+class _RateLimitGate:
+    """Thread-safe shared cooldown gate so one worker's HTTP 429 pauses sibling workers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._resume_at = 0.0
+
+    def defer(self, delay_seconds: float) -> None:
+        if not math.isfinite(delay_seconds) or delay_seconds <= 0:
+            return
+        capped = min(delay_seconds, MAX_RETRY_AFTER_SECONDS)
+        deadline = time.monotonic() + capped
+        with self._lock:
+            if deadline > self._resume_at:
+                self._resume_at = deadline
+
+    def wait(self) -> float:
+        with self._lock:
+            remaining = self._resume_at - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+            return remaining
+        return 0.0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._resume_at = 0.0
+
+
+_RATE_LIMIT_GATE = _RateLimitGate()
+
+
+def _backoff_seconds(attempt: int) -> float:
+    """Return bounded jittered exponential backoff in seconds (0.5x..1.0x)."""
+
+    base = BACKOFF_SECONDS * float(1 << min(max(0, attempt - 1), 16))
+    jitter = 0.5 + (random.random() * 0.5)
+    return min(base * jitter, MAX_RETRY_AFTER_SECONDS)
+
+
+def _normalize_timeout(timeout: int | float | tuple[float, float]) -> tuple[float, float]:
+    """Split scalar timeouts into ``(connect_timeout, read_timeout)`` for fast dead-host failure."""
+
+    if isinstance(timeout, tuple):
+        return timeout
+    read_timeout = max(1.0, float(timeout))
+    connect_timeout = min(float(DEFAULT_CONNECT_TIMEOUT), read_timeout)
+    return (connect_timeout, read_timeout)
+
+
+def _origin_key(url: str) -> tuple[str, str, int] | None:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, effective_port)
+
+
+def is_same_origin(url: str, *, base_url: str | None = None) -> bool:
+    """Return True iff ``url`` has the exact same scheme, host, and port as the API base URL."""
+
+    target = _origin_key(url)
+    expected = _origin_key(_resolve_base_url(base_url))
+    return target is not None and expected is not None and target == expected
 
 
 def _get_session() -> Any | None:
@@ -58,24 +132,39 @@ def _get_session() -> Any | None:
     return session
 
 
-def _http_get(url: str, *, headers: dict[str, str], params: dict[str, str] | None, timeout: int) -> Any:
+def _http_get(
+    url: str,
+    *,
+    headers: dict[str, str],
+    params: dict[str, str] | None,
+    timeout: int | float | tuple[float, float],
+) -> Any:
     """Issue a GET via pooled Session unless ``requests.get`` is monkeypatched."""
 
+    norm_timeout = _normalize_timeout(timeout)
     if getattr(requests, "get", None) is _ORIG_REQUESTS_GET:
         session = _get_session()
         if session is not None:
-            return session.get(url, headers=headers, params=params, timeout=timeout)
-    return requests.get(url, headers=headers, params=params, timeout=timeout)
+            return session.get(url, headers=headers, params=params, timeout=norm_timeout)
+    return requests.get(url, headers=headers, params=params, timeout=norm_timeout)
 
 
-def _http_request(method: str, url: str, *, headers: dict[str, str], timeout: int, **kwargs: Any) -> Any:
+def _http_request(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: int | float | tuple[float, float],
+    **kwargs: Any,
+) -> Any:
     """Issue a request via pooled Session unless ``requests.request`` is monkeypatched."""
 
+    norm_timeout = _normalize_timeout(timeout)
     if getattr(requests, "request", None) is _ORIG_REQUESTS_REQUEST:
         session = _get_session()
         if session is not None:
-            return session.request(method, url, headers=headers, timeout=timeout, **kwargs)
-    return requests.request(method, url, headers=headers, timeout=timeout, **kwargs)
+            return session.request(method, url, headers=headers, timeout=norm_timeout, **kwargs)
+    return requests.request(method, url, headers=headers, timeout=norm_timeout, **kwargs)
 
 
 def git_blob_sha(data: bytes) -> str:
@@ -163,16 +252,26 @@ def request_json(
     attempts = max(1, max_attempts)
     resp: Any = None
     for attempt in range(1, attempts + 1):
+        if attempt == 1:
+            _RATE_LIMIT_GATE.wait()
         try:
             resp = _http_request(method, url, headers=headers, timeout=timeout, **kwargs)
         except req_exc as exc:
             if attempt == attempts:
                 die(f"{method} {url} failed: {exc}", error=RemoteError)
-            time.sleep(BACKOFF_SECONDS * (2 ** (attempt - 1)))
+            time.sleep(_backoff_seconds(attempt))
             continue
         if resp.status_code in RETRY_STATUSES and attempt < attempts:
             retry_after = _parse_retry_after(resp)
-            time.sleep(retry_after if retry_after is not None else BACKOFF_SECONDS * (2 ** (attempt - 1)))
+            delay = retry_after if retry_after is not None else _backoff_seconds(attempt)
+            if resp.status_code == 429 or retry_after is not None:
+                _RATE_LIMIT_GATE.defer(delay)
+                t0 = time.monotonic()
+                time.sleep(delay)
+                if delay > 0 and (time.monotonic() - t0) < delay * 0.5:
+                    _RATE_LIMIT_GATE.reset()
+            else:
+                time.sleep(delay)
             continue
         break
     if resp.status_code >= 400:
@@ -191,17 +290,19 @@ def request_json(
 
 def _get_with_retry(
     url: str,
-    token: str,
+    token: str | None,
     params: dict[str, str] | None = None,
     *,
     timeout: int = DEFAULT_GET_TIMEOUT,
 ) -> Any:
     """GET with bounded retries; only idempotent reads are retried."""
 
-    headers = {"Authorization": f"token {token}"}
+    headers: dict[str, str] = {"Authorization": f"token {token}"} if token else {}
     req_exc = getattr(requests, "RequestException", OSError)
     last_error = "unknown failure"
     for attempt in range(1, MAX_GET_ATTEMPTS + 1):
+        if attempt == 1:
+            _RATE_LIMIT_GATE.wait()
         try:
             resp = _http_get(url, headers=headers, params=params, timeout=timeout)
         except req_exc as exc:
@@ -213,11 +314,36 @@ def _get_with_retry(
                 return resp
             last_error = f"HTTP {resp.status_code}"
             retry_after = _parse_retry_after(resp)
-            if retry_after is not None:
-                time.sleep(retry_after)
-                continue
-        time.sleep(BACKOFF_SECONDS * (2 ** (attempt - 1)))
+            delay = retry_after if retry_after is not None else _backoff_seconds(attempt)
+            if resp.status_code == 429 or retry_after is not None:
+                _RATE_LIMIT_GATE.defer(delay)
+                t0 = time.monotonic()
+                time.sleep(delay)
+                if delay > 0 and (time.monotonic() - t0) < delay * 0.5:
+                    _RATE_LIMIT_GATE.reset()
+            else:
+                time.sleep(delay)
+            continue
+        time.sleep(_backoff_seconds(attempt))
     die(f"GET {url} failed after {MAX_GET_ATTEMPTS} attempt(s): {last_error}", error=RemoteError)
+
+
+def download_bytes(
+    url: str,
+    token: str,
+    *,
+    base_url: str | None = None,
+    timeout: int = DEFAULT_GET_TIMEOUT,
+) -> bytes:
+    """Download raw bytes from an HTTP(S) URL, sending auth credentials ONLY to same-origin hosts."""
+
+    if _origin_key(url) is None:
+        die(f"Refusing to download from unsupported or malformed URL: {url}", error=RemoteError)
+    auth_token: str | None = token if is_same_origin(url, base_url=base_url) else None
+    resp = _get_with_retry(url, auth_token, timeout=timeout)
+    if resp.status_code >= 400:
+        die(f"Failed to download {url}: HTTP {resp.status_code}", error=RemoteError)
+    return bytes(resp.content)
 
 
 def get_contents(

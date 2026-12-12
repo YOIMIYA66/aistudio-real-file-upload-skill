@@ -544,7 +544,7 @@ class GuardClient:
     def diff(self, source_a: str | Path, source_b: str | Path) -> dict[str, Any]:
         """Compare two dataset directories or dataset.lock.json files."""
 
-        return lifecycle.diff_snapshots(Path(source_a), Path(source_b), excludes=self.exclude)
+        return lifecycle.diff_snapshots(Path(source_a), Path(source_b), excludes=self.exclude, workers=self.workers)
 
     def scan(self, path: str | Path, *, redact: bool = False, apply: bool = False) -> dict[str, Any]:
         """Scan dataset files for leaked secrets and PII, with optional in-place redaction."""
