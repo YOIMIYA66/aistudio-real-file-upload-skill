@@ -1,5 +1,7 @@
 # AI Studio Dataset Guard
 
+**中文** | [English](README_EN.md)
+
 [![Codex Skill](https://raw.githubusercontent.com/YOIMIYA66/aistudio-real-file-upload-skill/main/docs/assets/badges/codex-skill.svg)](https://github.com/YOIMIYA66/aistudio-real-file-upload-skill/blob/main/SKILL.md)
 [![Baidu AI Studio](https://raw.githubusercontent.com/YOIMIYA66/aistudio-real-file-upload-skill/main/docs/assets/badges/platform-baidu-ai-studio.svg)](#快速开始)
 [![Verified Real Files](https://raw.githubusercontent.com/YOIMIYA66/aistudio-real-file-upload-skill/main/docs/assets/badges/guard-no-lfs-pointer-sha-256-manifest.svg)](#六项安全能力)
@@ -65,8 +67,12 @@ aistudio-guard init ./processed --repo-id <owner>/<dataset-repo>
 # 1. 只读预检 + 深度数据体检（LFS Pointer/空文件/UTF-8/JSONL 断行/重复行/BOM-CRLF/CSV 列校验）
 aistudio-guard check ./processed --deep --format table
 
-# 2. 受保护上传闭环（自动跳过未变更文件 + 输出加密上传回执）
-aistudio-guard upload ./processed --skip-unchanged --verify --receipt upload-receipt.json
+# 2. 自动修复 BOM / CRLF / JSONL 空行与重复行，并对超大文件流式分片
+aistudio-guard fix ./processed --dedupe-jsonl --apply
+aistudio-guard split ./processed/big.jsonl --max-mb 40 --output-dir ./processed/shards
+
+# 3. 受保护上传闭环（自动跳过未变更文件 + 断点续传状态 + 输出加密上传回执）
+aistudio-guard upload ./processed --skip-unchanged --state-file .upload-state.json --resume --verify --receipt upload-receipt.json
 
 # 3. Terraform 风格差异计划（先看 ADD / UPDATE / SKIP / REMOTE_ONLY，再 --apply）
 aistudio-guard sync ./processed --format table
@@ -96,6 +102,8 @@ aistudio-guard completion bash   # 也支持 zsh / powershell
 | --- | --- | :---: |
 | `init [dir]` | 一键生成 `.aistudio-guard.toml` 与 `.guardignore` 模板 | 否 |
 | `check <path>` | 只读预检（LFS Pointer、`.gitattributes` 防护、远端冲突；`--deep` 深度体检） | 否 |
+| `fix <path>` | 一键修复 UTF-8 BOM、CRLF 换行、JSONL 空行及重复行（默认预览，加 `--apply` 生效） | 否 |
+| `split <file>` | 零依赖流式分片超大 `.jsonl`/`.csv`/`.tsv`（CSV/TSV 自动保留表头） | 否 |
 | `upload <path>` | 预检 → 快照 → 上传 → 校验，支持 `--skip-unchanged`、`--workers`、`--exclude`、`--receipt` | 是 |
 | `sync <dir>` | 对比本地与远端 Git blob SHA，输出 `ADD/UPDATE/SKIP/REMOTE_ONLY` 计划；`--apply` 执行上传 | 仅 `--apply` |
 | `ls` | 列出远端仓库文件与 Git blob SHA（支持 `--prefix` 与 `--format table`） | 否 |
@@ -155,3 +163,15 @@ drifts = guard.verify_lock("./processed", "dataset.lock.json")
 ## License
 
 MIT
+
+## `pre-commit` Hook 集成
+
+在数据集仓库的 `.pre-commit-config.yaml` 中加入以下配置，即可在 `git commit` 前自动拦截 LFS 指针残留与坏数据：
+
+```yaml
+repos:
+  - repo: https://github.com/YOIMIYA66/aistudio-real-file-upload-skill
+    rev: v0.1.0
+    hooks:
+      - id: aistudio-guard-check
+```

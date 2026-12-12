@@ -6,6 +6,7 @@ import os
 import stat
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import paths
 from .exceptions import PreflightError, SnapshotDriftError, UsageError, die
@@ -59,7 +60,10 @@ def _assert_within_local_root(root: Path, candidate: Path) -> None:
         )
 
 
-_ConcretePathType = type(Path())
+if TYPE_CHECKING:
+    _ConcretePathType = Path
+else:
+    _ConcretePathType = type(Path())
 
 
 _BOUND_LOCAL_IDENTITIES: dict[str, tuple[int, int, int, int, int]] = {}
@@ -75,9 +79,10 @@ def _bound_path_key(path: Path) -> str:
 def _local_file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
     # Windows stat and fstat can expose different ctime semantics on newer
     # Python versions. Compare their explicit creation time when available.
+    birthtime_ns = getattr(info, "st_birthtime_ns", None) if os.name == "nt" else None
     identity_time_ns = (
-        info.st_birthtime_ns
-        if os.name == "nt" and hasattr(info, "st_birthtime_ns")
+        birthtime_ns
+        if birthtime_ns is not None
         else getattr(info, "st_ctime_ns", int(info.st_ctime * 1_000_000_000))
     )
     return (

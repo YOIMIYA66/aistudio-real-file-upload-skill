@@ -2,41 +2,49 @@
 
 ## 0.1.0
 
-First packaged release. The pre-package single script is now a full-featured PyPI CLI and Python SDK with zero extra runtime dependencies beyond `requests`.
+First packaged release. The pre-package single script is now a full-featured PyPI CLI and Python SDK with zero extra runtime dependencies beyond `requests` and strict PEP 561 typing (`mypy --strict`).
 
 ### Added
 
 - `src/` package layout with modular architecture: `client`, `paths`, `snapshot`,
   `lfs`, `manifest`, `verifier`, `cleanup`, `inspector`, `ignore`, `receipt`,
-  `formatting`, `sdk`, `reporters`, `models`, `config`, `exceptions`, `cli`.
+  `sanitizer`, `formatting`, `sdk`, `reporters`, `models`, `config`, `exceptions`, `cli`.
 - Public Python SDK (`GuardClient`, `load_project_config`, `build_receipt`,
-  `verify_against_lock`) exported from `aistudio_dataset_guard`.
+  `verify_against_lock`, `verify_remote_against_lock`, `fix_dataset_files`,
+  `split_dataset_file`, `load_upload_state`, `save_upload_state`) exported from
+  `aistudio_dataset_guard`.
 - Project-level configuration auto-discovery (`.aistudio-guard.toml`,
   `aistudio-guard.toml`, or `[tool.aistudio-guard]` in `pyproject.toml`, with a
   zero-dependency TOML fallback for Python 3.9/3.10).
-- `.guardignore` and repeatable `--exclude` glob filtering across `check`, `upload`,
-  `sync`, `verify`, and `lock`.
+- `.guardignore` and repeatable `--exclude` glob filtering across `check`, `fix`,
+  `upload`, `sync`, `verify`, and `lock`.
 - Subcommands:
-  - `check` (read-only preflight + `--deep` dataset health inspection + `--format table`).
+  - `init` (scaffold starter `.aistudio-guard.toml` and `.guardignore`).
+  - `check` (read-only preflight + `--deep` dataset health inspection including CSV column consistency, JSONL exact duplicate detection, BOM/CRLF warnings + `--format table`).
+  - `fix` (dry-run by default; `--apply` strips UTF-8 BOM, normalizes CRLF to LF, removes blank lines and optional `--dedupe-jsonl` duplicates safely in binary mode).
+  - `split` (zero-dependency streaming splitter for oversized `.jsonl`, `.csv`, and `.tsv` files by `--max-lines` or `--max-mb`, preserving CSV/TSV headers on every shard).
   - `upload` (preflight → snapshot → upload → verify, with `--skip-unchanged`,
-    `--workers`, `--branch`, `--exclude`, and `--receipt`).
+    `--state-file` / `--resume` crash-recovery state persistence, `--workers`,
+    `--branch`, `--exclude`, and `--receipt`).
   - `sync` (Terraform-style `ADD / UPDATE / SKIP / REMOTE_ONLY` diff plan with
     `--format table`, `--apply`, and `--receipt`).
   - `ls` (list remote dataset files and Git blob SHAs with `--prefix` and `--format table`).
   - `verify` (concurrent post-hoc audit of remote files and `.gitattributes`).
-  - `lock` (generate and verify cryptographic `dataset.lock.json` files).
+  - `lock` (generate and verify cryptographic `dataset.lock.json` files locally or zero-download against remote repositories via `--remote`).
   - `clean` (manifest-authorized prefix and backslash cleanup).
   - `init-card` (automated Dataset Card `README.md` generator with real file inventory
     and sample schema detection).
   - `doctor` (environment, config, token, endpoint, and optional `--repo-id` probe).
   - `completion` (`bash`, `zsh`, and `powershell` completion scripts).
+- Native `.pre-commit-hooks.yaml` for running `aistudio-guard check --deep` and `fix --apply` in Git pre-commit workflows.
 - Thread-local `requests.Session` connection pooling, `Retry-After` header support,
   streaming `git_blob_sha_file()`, and bounded exponential backoff for idempotent GETs.
 - Transactional rollback of `.gitattributes` and hardened LFS rule matching.
 - Mandatory secret redaction across human stdout, stderr, and JSON `errors`.
+- Opt-in `@pytest.mark.live` integration test fixture (`tests/test_live_integration.py`) and bilingual documentation (`README.md` + `README_EN.md`).
 
 ### Changed
 
 - `scripts/upload_real_files.py` is now a thin compatibility shim; all legacy flags
   and the tab-separated output protocol are unchanged.
-- Documentation (`README.md`) now uses PyPI-safe absolute asset URLs.
+- Documentation (`README.md`, `README_EN.md`) uses PyPI-safe absolute asset URLs.

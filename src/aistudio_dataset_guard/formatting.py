@@ -41,7 +41,7 @@ def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join(lines)
 
 
-_SUBCOMMANDS = "init check upload verify sync ls clean lock init-card doctor completion"
+_SUBCOMMANDS = "init check fix split upload verify sync ls clean lock init-card doctor completion"
 
 
 def generate_completion(shell: str) -> str:
@@ -59,7 +59,7 @@ _aistudio_guard_complete() {{
         COMPREPLY=( $(compgen -W "${{commands}} --json --version --help" -- "${{cur}}") )
         return 0
     fi
-    COMPREPLY=( $(compgen -W "--repo-id --branch --workers --json --help --verify --dry-run --apply --deep --skip-unchanged --exclude --receipt --format" -- "${{cur}}") )
+    COMPREPLY=( $(compgen -W "--repo-id --branch --workers --json --help --verify --dry-run --apply --deep --skip-unchanged --exclude --receipt --format --resume --state-file --max-lines --max-mb --dedupe-jsonl" -- "${{cur}}") )
 }}
 complete -F _aistudio_guard_complete aistudio-guard aistudio-dataset-guard
 """
@@ -70,6 +70,8 @@ _aistudio_guard() {
     commands=(
         'init:Scaffold .aistudio-guard.toml and .guardignore'
         'check:Read-only preflight and deep dataset health check'
+        'fix:Auto-fix UTF-8 BOM, CRLF endings and JSONL duplicates'
+        'split:Stream-split large JSONL/CSV/TSV files into shards'
         'upload:Preflight, snapshot, upload and verify real files'
         'verify:Post-hoc audit of remote files and .gitattributes'
         'sync:Terraform-style diff plan with optional --apply'

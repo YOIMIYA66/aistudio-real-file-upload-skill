@@ -5,7 +5,19 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from . import client, config, ignore, inspector, lfs, models, paths, receipt, reporters, snapshot
+from . import (
+    client,
+    config,
+    ignore,
+    inspector,
+    lfs,
+    models,
+    paths,
+    receipt,
+    reporters,
+    sanitizer,
+    snapshot,
+)
 from .exceptions import PreflightError, UsageError, VerificationError, die
 
 
@@ -25,7 +37,10 @@ class GuardClient:
         proj = ignore.load_project_config(Path(config_dir) if config_dir else None)
         resolved_repo = repo_id or proj.repo_id
         if not resolved_repo:
-            die("repo_id is required (pass it directly or set repo_id in .aistudio-guard.toml).", error=UsageError)
+            die(
+                "repo_id is required (pass it directly or set repo_id in .aistudio-guard.toml).",
+                error=UsageError,
+            )
         self.repo_id = paths.normalize_repo_id(resolved_repo)
         self._explicit_token = token.strip() if token else None
         if self._explicit_token:
@@ -114,6 +129,49 @@ class GuardClient:
                 )
         return findings
 
+    def fix(
+        self,
+        path: str | Path,
+        *,
+        strip_bom: bool = True,
+        normalize_lf: bool = True,
+        strip_blank_jsonl: bool = True,
+        dedupe_jsonl: bool = False,
+        apply: bool = False,
+    ) -> list[sanitizer.FixItem]:
+        """Inspect and optionally auto-fix dataset hygiene issues (BOM, CRLF, JSONL duplicates)."""
+
+        files = self._collect(path)
+        return sanitizer.fix_dataset_files(
+            files,
+            strip_bom=strip_bom,
+            normalize_lf=normalize_lf,
+            strip_blank_jsonl=strip_blank_jsonl,
+            dedupe_jsonl=dedupe_jsonl,
+            apply=apply,
+        )
+
+    @staticmethod
+    def split(
+        input_path: str | Path,
+        *,
+        output_dir: str | Path | None = None,
+        max_lines: int | None = None,
+        max_bytes: int | None = None,
+        prefix: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Stream-split a large JSONL/CSV/TSV file into upload-friendly shards."""
+
+        return sanitizer.split_dataset_file(
+            Path(input_path),
+            output_dir=Path(output_dir) if output_dir is not None else None,
+            max_lines=max_lines,
+            max_bytes=max_bytes,
+            prefix=prefix,
+            dry_run=dry_run,
+        )
+
     def plan_sync(self, local_dir: str | Path) -> models.SyncPlan:
         """Compute a Terraform-style sync plan comparing ``local_dir`` against remote."""
 
@@ -157,59 +215,102 @@ class GuardClient:
         verify_after: bool = True,
         dry_run: bool = False,
         receipt_path: str | Path | None = None,
+        state_file: str | Path | None = None,
+        resume: bool = False,
     ) -> list[str]:
         """Preflight, snapshot, upload, and optionally verify files. Returns uploaded paths."""
 
         files = self._collect(path, path_in_repo)
         token = self._token()
-        authorized = inspector.preflight_upload_targets(
-            self.repo_id,
-            token,
-            files,
-            overwrite_existing=overwrite_existing,
-            branch=self.branch,
-            workers=self.workers,
-            skip_unchanged=skip_unchanged,
+
+        resolved_state_path: Path | None = None
+        upload_state: dict[str, Any] | None = None
+        if resume or state_file is not None:
+            resolved_state_path = Path(state_file or receipt.DEFAULT_STATE_FILENAME)
+            upload_state = receipt.load_upload_state(
+                resolved_state_path, repo_id=self.repo_id, branch=self.branch
+            )
+
+        pending_files: list[tuple[Path, str]] = []
+        statuses: dict[str, str] = {}
+        local_digests: dict[str, str] = {}
+        for local_path, repo_path in files:
+            data = local_path.read_bytes()
+            digest = receipt.sha256_bytes(data)
+            local_digests[repo_path] = digest
+            if (
+                resume
+                and upload_state is not None
+                and receipt.is_completed_in_state(upload_state, repo_path, digest)
+            ):
+                statuses[repo_path] = "resumed_skip"
+            else:
+                pending_files.append((local_path, repo_path))
+
+        authorized = (
+            inspector.preflight_upload_targets(
+                self.repo_id,
+                token,
+                pending_files,
+                overwrite_existing=overwrite_existing,
+                branch=self.branch,
+                workers=self.workers,
+                skip_unchanged=skip_unchanged,
+            )
+            if pending_files
+            else {}
         )
         to_upload = [
             (local_path, repo_path)
-            for local_path, repo_path in files
+            for local_path, repo_path in pending_files
             if authorized[repo_path] != inspector.SKIP_UNCHANGED_MARKER
         ]
+        for _lp, repo_path in pending_files:
+            if authorized[repo_path] == inspector.SKIP_UNCHANGED_MARKER:
+                statuses[repo_path] = "skipped"
+
         if dry_run:
             return [repo_path for _lp, repo_path in to_upload]
 
         uploaded: list[str] = []
         sizes: dict[str, int] = {}
-        statuses: dict[str, str] = {
-            repo_path: "skipped"
-            for _lp, repo_path in files
-            if authorized[repo_path] == inspector.SKIP_UNCHANGED_MARKER
-        }
         for local_path, repo_path in to_upload:
             data = local_path.read_bytes()
             sizes[repo_path] = len(data)
-            if self.branch == config.DEFAULT_BRANCH:
-                client.write_file(
-                    self.repo_id,
-                    repo_path,
-                    data,
-                    token,
-                    f"upload real file {repo_path}",
-                    authorized_remote_sha=authorized[repo_path],
-                )
-            else:
-                client.write_file(
-                    self.repo_id,
-                    repo_path,
-                    data,
-                    token,
-                    f"upload real file {repo_path}",
-                    authorized_remote_sha=authorized[repo_path],
-                    branch=self.branch,
-                )
+            try:
+                if self.branch == config.DEFAULT_BRANCH:
+                    client.write_file(
+                        self.repo_id,
+                        repo_path,
+                        data,
+                        token,
+                        f"upload real file {repo_path}",
+                        authorized_remote_sha=authorized[repo_path],
+                    )
+                else:
+                    client.write_file(
+                        self.repo_id,
+                        repo_path,
+                        data,
+                        token,
+                        f"upload real file {repo_path}",
+                        authorized_remote_sha=authorized[repo_path],
+                        branch=self.branch,
+                    )
+            except Exception as exc:
+                if upload_state is not None and resolved_state_path is not None:
+                    upload_state["failed"][repo_path] = str(exc)
+                    receipt.save_upload_state(resolved_state_path, upload_state)
+                raise
             uploaded.append(repo_path)
             statuses[repo_path] = "uploaded"
+            if upload_state is not None and resolved_state_path is not None:
+                upload_state["completed"][repo_path] = {
+                    "sha256": local_digests[repo_path],
+                    "size": len(data),
+                }
+                upload_state["failed"].pop(repo_path, None)
+                receipt.save_upload_state(resolved_state_path, upload_state)
 
         if verify_after and to_upload:
             exts = snapshot.upload_extensions(to_upload, None)
@@ -233,7 +334,9 @@ class GuardClient:
             receipt.write_receipt(Path(receipt_path), payload, force=True)
         return uploaded
 
-    def write_lock(self, local_dir: str | Path, output_path: str | Path, *, force: bool = False) -> tuple[Path, str]:
+    def write_lock(
+        self, local_dir: str | Path, output_path: str | Path, *, force: bool = False
+    ) -> tuple[Path, str]:
         """Generate a cryptographic dataset.lock.json for ``local_dir``."""
 
         files = self._collect(local_dir)

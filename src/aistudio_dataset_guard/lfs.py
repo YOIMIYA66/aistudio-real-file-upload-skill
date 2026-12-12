@@ -134,7 +134,8 @@ def remove_lfs_rules(
 
     expected_replacement_digest = hashlib.sha256(replacement_bytes).hexdigest()
     if (
-        approved_change["gitattributesSha"] != current_sha
+        approved_change is None
+        or approved_change["gitattributesSha"] != current_sha
         or approved_change["extensions"] != sorted(extensions)
         or approved_change["removedRules"] != removed
         or approved_change["replacementContentSha256"] != expected_replacement_digest

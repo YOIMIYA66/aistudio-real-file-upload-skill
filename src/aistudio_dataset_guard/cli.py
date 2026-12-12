@@ -23,6 +23,7 @@ from . import (
     paths,
     receipt,
     reporters,
+    sanitizer,
     snapshot,
     verifier,
 )
@@ -40,6 +41,8 @@ local_sources = snapshot
 SUBCOMMANDS = (
     "init",
     "check",
+    "fix",
+    "split",
     "upload",
     "verify",
     "sync",
@@ -60,6 +63,8 @@ Safety-first dataset upload guard for Baidu AI Studio dataset repositories.
 commands:
   init        Scaffold .aistudio-guard.toml and .guardignore in a dataset directory
   check       Read-only preflight (LFS pointers, optional --deep health check, remote conflicts)
+  fix         Auto-fix UTF-8 BOM, CRLF endings, blank lines and JSONL duplicates (--apply)
+  split       Stream-split large JSONL/CSV/TSV files into upload-friendly shards
   upload      Preflight, snapshot, upload (--skip-unchanged / --workers / --receipt) and verify
   verify      Post-hoc concurrent audit of remote file sizes, is_lfs flags and .gitattributes
   sync        Terraform-style diff plan (ADD / UPDATE / SKIP / REMOTE_ONLY) with --apply
@@ -127,6 +132,15 @@ def _build_legacy_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--receipt",
         help="Write a cryptographic JSON upload receipt to this file path after upload",
+    )
+    parser.add_argument(
+        "--state-file",
+        help="Persist per-file upload progress/failures to this JSON state file",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume an interrupted upload by skipping files recorded as completed in --state-file",
     )
     parser.add_argument(
         "--delete-prefix",
@@ -245,6 +259,9 @@ def _run_legacy(args: argparse.Namespace) -> None:
     skip_unchanged = bool(getattr(args, "skip_unchanged", False))
     excludes = list(getattr(args, "exclude", []) or [])
     receipt_path = getattr(args, "receipt", None)
+    state_file_arg = getattr(args, "state_file", None)
+    resume = bool(getattr(args, "resume", False))
+    resolved_state_path = Path(state_file_arg or receipt.DEFAULT_STATE_FILENAME) if (resume or state_file_arg) else None
 
     paths.normalize_repo_id(args.repo_id)
     if args.path_in_repo is not None:
@@ -412,16 +429,38 @@ def _run_legacy(args: argparse.Namespace) -> None:
         )
         return
 
+    upload_state = (
+        receipt.load_upload_state(resolved_state_path, repo_id=args.repo_id, branch=branch)
+        if resolved_state_path is not None
+        else None
+    )
+    local_sha256_map: dict[str, str] = {}
+    preflight_candidates: list[tuple[Path, str]] = []
+    resumed_skipped: set[str] = set()
+    if upload_state is not None:
+        for lp, rp in files:
+            digest = receipt.sha256_bytes(lp.read_bytes())
+            local_sha256_map[rp] = digest
+            if resume and receipt.is_completed_in_state(upload_state, rp, digest):
+                resumed_skipped.add(rp)
+                reporters.line(f"SKIPPED_RESUMED\t{rp}")
+            else:
+                preflight_candidates.append((lp, rp))
+    else:
+        preflight_candidates = list(files)
+
     use_extended_preflight = (
         (branch != config.DEFAULT_BRANCH or workers > 1 or skip_unchanged)
         and getattr(verifier.preflight_upload_targets, "__module__", "")
         == "aistudio_dataset_guard.verifier"
     )
-    if use_extended_preflight:
+    if not preflight_candidates:
+        authorized_targets: dict[str, str | None] = {}
+    elif use_extended_preflight:
         authorized_targets = inspector.preflight_upload_targets(
             args.repo_id,
             token,
-            files,
+            preflight_candidates,
             overwrite_existing=args.overwrite_existing,
             expected_remote_sha=args.expected_remote_sha,
             branch=branch,
@@ -432,10 +471,12 @@ def _run_legacy(args: argparse.Namespace) -> None:
         authorized_targets = verifier.preflight_upload_targets(
             args.repo_id,
             token,
-            files,
+            preflight_candidates,
             overwrite_existing=args.overwrite_existing,
             expected_remote_sha=args.expected_remote_sha,
         )
+    for rp in resumed_skipped:
+        authorized_targets[rp] = inspector.SKIP_UNCHANGED_MARKER
     active_files = [
         (local_path, repo_path)
         for local_path, repo_path in files
@@ -458,16 +499,29 @@ def _run_legacy(args: argparse.Namespace) -> None:
             snapshot_buf.seek(0)
 
         if args.remove_lfs_rules:
-            lfs_kwargs: dict[str, object] = {
-                "manifest_path": Path(args.lfs_rule_manifest),
-                "manifest_sha256": args.lfs_rule_manifest_sha256,
-                "confirm": args.confirm_lfs_rule_change,
-                "expected_gitattributes_sha": args.expected_gitattributes_sha,
-                "dry_run": args.dry_run,
-            }
-            if branch != config.DEFAULT_BRANCH:
-                lfs_kwargs["branch"] = branch
-            removed = lfs.remove_lfs_rules(args.repo_id, token, extensions, **lfs_kwargs)
+            if branch == config.DEFAULT_BRANCH:
+                removed = lfs.remove_lfs_rules(
+                    args.repo_id,
+                    token,
+                    extensions,
+                    manifest_path=Path(args.lfs_rule_manifest),
+                    manifest_sha256=args.lfs_rule_manifest_sha256,
+                    confirm=args.confirm_lfs_rule_change,
+                    expected_gitattributes_sha=args.expected_gitattributes_sha,
+                    dry_run=args.dry_run,
+                )
+            else:
+                removed = lfs.remove_lfs_rules(
+                    args.repo_id,
+                    token,
+                    extensions,
+                    manifest_path=Path(args.lfs_rule_manifest),
+                    manifest_sha256=args.lfs_rule_manifest_sha256,
+                    confirm=args.confirm_lfs_rule_change,
+                    expected_gitattributes_sha=args.expected_gitattributes_sha,
+                    dry_run=args.dry_run,
+                    branch=branch,
+                )
             rule_action = "WOULD_REMOVE_LFS_RULE" if args.dry_run else "REMOVED_LFS_RULE"
             for line in removed:
                 reporters.line(f"{rule_action}\t{line}")
@@ -481,15 +535,29 @@ def _run_legacy(args: argparse.Namespace) -> None:
         for index, (_local_path, repo_path) in enumerate(active_files, start=1):
             data = snapshot_buf.read(upload_sizes[repo_path])
             reporters.progress(index, total, f"Uploading {repo_path} ({len(data)} bytes)")
-            _write_remote_file(
-                args.repo_id,
-                repo_path,
-                data,
-                token,
-                f"upload real file {repo_path}",
-                authorized_remote_sha=authorized_targets[repo_path],
-                branch=branch,
-            )
+            try:
+                _write_remote_file(
+                    args.repo_id,
+                    repo_path,
+                    data,
+                    token,
+                    f"upload real file {repo_path}",
+                    authorized_remote_sha=authorized_targets[repo_path],
+                    branch=branch,
+                )
+            except Exception as exc:
+                if upload_state is not None and resolved_state_path is not None:
+                    upload_state["failed"][repo_path] = str(exc)
+                    saved = receipt.save_upload_state(resolved_state_path, upload_state)
+                    reporters.line(f"STATE_SAVED\t{saved}")
+                raise
+            if upload_state is not None and resolved_state_path is not None:
+                upload_state["completed"][repo_path] = {
+                    "sha256": local_sha256_map.get(repo_path) or receipt.sha256_bytes(data),
+                    "size": len(data),
+                }
+                upload_state["failed"].pop(repo_path, None)
+                receipt.save_upload_state(resolved_state_path, upload_state)
             reporters.line(f"UPLOADED\t{repo_path}\t{len(data)} bytes")
             del data
 
@@ -617,6 +685,8 @@ def _cmd_upload(rest: list[str]) -> None:
     parser.add_argument("--workers", type=int)
     parser.add_argument("--exclude", action="append", default=[])
     parser.add_argument("--receipt", help="Write a cryptographic JSON receipt after upload")
+    parser.add_argument("--state-file", help="Persist per-file upload progress/failures to this JSON state file")
+    parser.add_argument("--resume", action="store_true", help="Resume an interrupted upload using --state-file")
     parser.add_argument("--verify", action="store_true", default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--remove-lfs-rules", action="store_true")
@@ -655,6 +725,7 @@ def _cmd_upload(rest: list[str]) -> None:
         ("--branch", branch),
         ("--workers", str(workers)),
         ("--receipt", args.receipt),
+        ("--state-file", args.state_file),
     ):
         if value:
             legacy += [flag, value]
@@ -667,6 +738,7 @@ def _cmd_upload(rest: list[str]) -> None:
         ("--dry-run", args.dry_run),
         ("--remove-lfs-rules", args.remove_lfs_rules),
         ("--confirm-lfs-rule-change", args.confirm_lfs_rule_change),
+        ("--resume", args.resume),
     ):
         if enabled:
             legacy.append(flag)
@@ -1247,6 +1319,134 @@ def _cmd_doctor(rest: list[str]) -> None:
     reporters.line("DOCTOR_OK\tall checks passed")
 
 
+
+def _cmd_fix(rest: list[str]) -> None:
+    """Auto-fix common dataset hygiene issues (BOM, CRLF, JSONL blank lines/duplicates)."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard fix",
+        description="Inspect and optionally repair UTF-8 BOM, CRLF endings, and JSONL duplicates.",
+    )
+    parser.add_argument("path", help="Local dataset directory or file to inspect/repair")
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write fixes in-place (default is dry-run preview without modifying files)",
+    )
+    parser.add_argument(
+        "--no-strip-bom",
+        action="store_true",
+        help="Do not strip UTF-8 BOM headers",
+    )
+    parser.add_argument(
+        "--no-normalize-lf",
+        action="store_true",
+        help="Do not convert CRLF/CR line endings to LF",
+    )
+    parser.add_argument(
+        "--keep-blank-jsonl",
+        action="store_true",
+        help="Keep empty/whitespace-only lines in .jsonl files",
+    )
+    parser.add_argument(
+        "--dedupe-jsonl",
+        action="store_true",
+        help="Remove exact duplicate lines in .jsonl files (preserving first occurrence)",
+    )
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--format", choices=("tab", "table"), default="tab")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    proj = ignore.load_project_config(Path(args.path) if Path(args.path).exists() else None)
+    excludes = list(proj.ignore) + list(args.exclude or [])
+    files = _collect_files(args.path, None, excludes=excludes)
+    items = sanitizer.fix_dataset_files(
+        files,
+        strip_bom=not args.no_strip_bom,
+        normalize_lf=not args.no_normalize_lf,
+        strip_blank_jsonl=not args.keep_blank_jsonl,
+        dedupe_jsonl=args.dedupe_jsonl,
+        apply=args.apply,
+    )
+    mode_tag = "FIX_APPLIED" if args.apply else "FIX_WOULD_APPLY"
+    if args.format == "table" and not reporters.json_mode() and items:
+        rows = [
+            (
+                "APPLIED" if item.applied else "DRY_RUN",
+                item.path,
+                ", ".join(item.changes),
+                f"{item.bytes_before} -> {item.bytes_after}",
+            )
+            for item in items
+        ]
+        print(formatting.render_table(("STATUS", "PATH", "CHANGES", "BYTES"), rows))
+    else:
+        for item in items:
+            reporters.line(
+                f"{mode_tag}\t{item.path}\t{','.join(item.changes)}\t"
+                f"{item.bytes_before}->{item.bytes_after}"
+            )
+    if not items:
+        reporters.line("FIX_OK\tno changes needed")
+    elif not args.apply:
+        reporters.line(f"FIX_DRY_RUN\t{len(items)} file(s) would be updated. Re-run with --apply.")
+
+
+def _cmd_split(rest: list[str]) -> None:
+    """Stream-split a large JSONL, CSV, or TSV file into upload-friendly shards."""
+
+    parser = argparse.ArgumentParser(
+        prog="aistudio-guard split",
+        description="Split a large .jsonl, .csv, or .tsv file into smaller shards (preserving CSV/TSV headers).",
+    )
+    parser.add_argument("path", help="Local .jsonl, .csv, or .tsv file to split")
+    parser.add_argument("--output-dir", help="Directory to write shards into")
+    parser.add_argument("--max-lines", type=int, help="Maximum data records per shard")
+    parser.add_argument("--max-mb", type=float, help="Approximate maximum shard size in MiB")
+    parser.add_argument("--prefix", help="Filename prefix for shards (defaults to input stem)")
+    parser.add_argument("--dry-run", action="store_true", help="Compute shard plan without writing files")
+    parser.add_argument("--format", choices=("tab", "table"), default="tab")
+    parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
+    args = parser.parse_args(rest)
+    if args.json:
+        reporters.set_json_mode(True)
+
+    max_bytes: int | None = None
+    if args.max_mb is not None:
+        if args.max_mb <= 0:
+            die("--max-mb must be positive.", error=UsageError)
+        max_bytes = max(1, int(args.max_mb * 1024 * 1024))
+
+    result = sanitizer.split_dataset_file(
+        Path(args.path),
+        output_dir=Path(args.output_dir) if args.output_dir else None,
+        max_lines=args.max_lines,
+        max_bytes=max_bytes,
+        prefix=args.prefix,
+        dry_run=args.dry_run,
+    )
+    reporters.line(
+        f"SPLIT_SUMMARY\tformat={result['format']}\trecords={result['totalRecords']}\t"
+        f"shards={result['shardCount']}\toutput_dir={result['outputDir']}"
+    )
+    shards = result["shards"]
+    if args.format == "table" and not reporters.json_mode() and shards:
+        rows = [
+            (s["name"], str(s["records"]), formatting.human_bytes(s["bytes"]))
+            for s in shards
+        ]
+        print(formatting.render_table(("SHARD", "RECORDS", "SIZE"), rows))
+    else:
+        tag = "SPLIT_WOULD_WRITE" if args.dry_run else "SPLIT_SHARD"
+        for shard in shards:
+            reporters.line(
+                f"{tag}\t{shard['path']}\trecords={shard['records']}\tbytes={shard['bytes']}"
+            )
+
+
 def _cmd_completion(rest: list[str]) -> None:
     """Output shell completion script for bash, zsh, or powershell."""
 
@@ -1263,6 +1463,8 @@ def _dispatch(name: str, rest: list[str]) -> None:
     handlers = {
         "init": _cmd_init,
         "check": _cmd_check,
+        "fix": _cmd_fix,
+        "split": _cmd_split,
         "upload": _cmd_upload,
         "verify": _cmd_verify,
         "sync": _cmd_sync,

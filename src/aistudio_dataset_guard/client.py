@@ -7,11 +7,11 @@ import hashlib
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 try:
-    import requests
+    import requests as requests
 except ImportError:  # pragma: no cover - dependency guard
     print("Missing dependency: requests. Install with: pip install requests", file=sys.stderr)
     raise
@@ -146,7 +146,7 @@ def request_json(
     if resp.status_code >= 400:
         die(f"{method} {url} failed: HTTP {resp.status_code}: {resp.text[:500]}", error=RemoteError)
     try:
-        return resp.json()
+        return cast(dict[str, Any], resp.json())
     except ValueError as exc:
         die(f"{method} {url} returned invalid JSON: {exc}", error=RemoteError)
 
@@ -197,7 +197,7 @@ def get_contents(
     if resp.status_code >= 400:
         die(f"GET {path} failed: HTTP {resp.status_code}: {resp.text[:500]}", error=RemoteError)
     try:
-        return resp.json()
+        return cast("dict[str, Any] | list[dict[str, Any]] | None", resp.json())
     except ValueError as exc:
         die(f"GET {path} returned invalid JSON: {exc}", error=RemoteError)
 
@@ -220,7 +220,7 @@ def get_exact_contents(
             error=RemoteError,
         )
     try:
-        return resp.json()
+        return cast("dict[str, Any] | None", resp.json())
     except ValueError as exc:
         die(f"GET exact path {path} returned invalid JSON: {exc}", error=RemoteError)
 

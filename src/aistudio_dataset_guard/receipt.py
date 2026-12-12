@@ -1,4 +1,4 @@
-"""Cryptographic dataset lockfiles and verifiable upload receipts."""
+"""Cryptographic dataset lockfiles, verifiable upload receipts, and resume state."""
 
 from __future__ import annotations
 
@@ -12,10 +12,18 @@ from . import client, paths
 from .exceptions import ManifestAuthError, UsageError, die
 
 LOCKFILE_SCHEMA = 1
+STATE_SCHEMA = 1
+DEFAULT_STATE_FILENAME = ".aistudio-guard-state.json"
+
+
+def sha256_bytes(data: bytes) -> str:
+    """Return lowercase hex SHA-256 digest of ``data``."""
+
+    return hashlib.sha256(data).hexdigest()
 
 
 def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+    return sha256_bytes(data)
 
 
 def build_receipt(
@@ -37,7 +45,7 @@ def build_receipt(
         entry: dict[str, Any] = {
             "path": repo_path,
             "size": size,
-            "sha256": _sha256_bytes(data),
+            "sha256": sha256_bytes(data),
             "gitBlobSha": client.git_blob_sha(data),
         }
         if statuses and repo_path in statuses:
@@ -58,7 +66,9 @@ def build_receipt(
     return payload
 
 
-def write_receipt(output_path: Path, receipt: dict[str, Any], *, force: bool = True) -> tuple[Path, str]:
+def write_receipt(
+    output_path: Path, receipt: dict[str, Any], *, force: bool = True
+) -> tuple[Path, str]:
     """Write receipt JSON to ``output_path`` and return ``(resolved_path, sha256_digest)``."""
 
     resolved = output_path.resolve()
@@ -71,7 +81,7 @@ def write_receipt(output_path: Path, receipt: dict[str, Any], *, force: bool = T
         )
     raw = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     resolved.write_bytes(raw)
-    return resolved, _sha256_bytes(raw)
+    return resolved, sha256_bytes(raw)
 
 
 def load_receipt(lock_path: Path) -> dict[str, Any]:
@@ -102,7 +112,9 @@ def verify_against_lock(
     """Compare local ``files`` against ``lock_payload`` and return a list of drift dicts."""
 
     expected: dict[str, dict[str, Any]] = {
-        entry["path"]: entry for entry in lock_payload["files"] if isinstance(entry, dict) and "path" in entry
+        entry["path"]: entry
+        for entry in lock_payload["files"]
+        if isinstance(entry, dict) and "path" in entry
     }
     resolved_lock = lock_file_path.resolve() if lock_file_path is not None else None
     actual_map = {
@@ -118,7 +130,7 @@ def verify_against_lock(
             drifts.append({"path": repo_path, "kind": "missing", "detail": "file missing locally"})
             continue
         data = actual_map[repo_path].read_bytes()
-        actual_sha256 = _sha256_bytes(data)
+        actual_sha256 = sha256_bytes(data)
         if actual_sha256 != entry.get("sha256"):
             drifts.append(
                 {
@@ -187,3 +199,62 @@ def verify_remote_against_lock(
                 }
             )
     return drifts
+
+
+def load_upload_state(
+    state_path: Path, *, repo_id: str, branch: str
+) -> dict[str, Any]:
+    """Load an existing upload resume state file, or initialize an empty one."""
+
+    normalized_repo = paths.normalize_repo_id(repo_id)
+    base: dict[str, Any] = {
+        "schemaVersion": STATE_SCHEMA,
+        "repoId": normalized_repo,
+        "branch": branch,
+        "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "completed": {},
+        "failed": {},
+    }
+    resolved = state_path.resolve()
+    if not resolved.exists():
+        return base
+    try:
+        loaded = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        die(f"Unable to parse upload state file {resolved}: {exc}", error=ManifestAuthError)
+    if (
+        not isinstance(loaded, dict)
+        or loaded.get("schemaVersion") != STATE_SCHEMA
+        or not isinstance(loaded.get("completed"), dict)
+        or not isinstance(loaded.get("failed"), dict)
+    ):
+        die(f"Unsupported or malformed upload state file: {resolved}", error=ManifestAuthError)
+    if loaded.get("repoId") != normalized_repo or loaded.get("branch") != branch:
+        die(
+            f"Upload state file {resolved} targets {loaded.get('repoId')}@{loaded.get('branch')}, "
+            f"not {normalized_repo}@{branch}.",
+            error=ManifestAuthError,
+        )
+    return loaded
+
+
+def save_upload_state(state_path: Path, state: dict[str, Any]) -> Path:
+    """Persist upload resume state JSON to ``state_path``."""
+
+    resolved = state_path.resolve()
+    if not resolved.parent.is_dir():
+        die(f"State file parent directory not found: {resolved.parent}", error=UsageError)
+    state["updatedAt"] = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    raw = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    resolved.write_bytes(raw)
+    return resolved
+
+
+def is_completed_in_state(state: dict[str, Any], repo_path: str, local_sha256: str) -> bool:
+    """Return True if ``repo_path`` was already uploaded with the exact ``local_sha256``."""
+
+    completed = state.get("completed")
+    if not isinstance(completed, dict):
+        return False
+    entry = completed.get(repo_path)
+    return isinstance(entry, dict) and entry.get("sha256") == local_sha256
