@@ -234,7 +234,7 @@ def test_init_card_generates_inventory_and_respects_force(tmp_path: Path) -> Non
 
 
 def test_guard_client_sdk_end_to_end(tmp_path: Path) -> None:
-    (tmp_path / "train.jsonl").write_text('{"x": 1}\n', encoding="utf-8")
+    (tmp_path / "train.jsonl").write_bytes(b'{"x": 1}\n')
     sdk = GuardClient("Owner/demo", token="secret-sdk-token", branch="main", workers=2)
 
     findings = sdk.check(tmp_path, deep=True, remote=False)
