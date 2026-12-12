@@ -181,7 +181,7 @@ MIT
 ```yaml
 repos:
   - repo: https://github.com/YOIMIYA66/aistudio-real-file-upload-skill
-    rev: v0.1.0
+    rev: v1.0.0rc1
     hooks:
       - id: aistudio-guard-check
 ```

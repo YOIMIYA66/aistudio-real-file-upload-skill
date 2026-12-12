@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import client, paths
+from . import __version__, client, paths
 from .exceptions import ManifestAuthError, UsageError, die
 
 LOCKFILE_SCHEMA = 1
@@ -31,7 +31,7 @@ def build_receipt(
     *,
     repo_id: str | None = None,
     branch: str = "master",
-    tool_version: str = "0.1.0",
+    tool_version: str | None = None,
     statuses: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic cryptographic receipt/lockfile for ``files``."""
@@ -55,7 +55,7 @@ def build_receipt(
     payload: dict[str, Any] = {
         "schemaVersion": LOCKFILE_SCHEMA,
         "tool": "aistudio-dataset-guard",
-        "toolVersion": tool_version,
+        "toolVersion": tool_version or __version__,
         "generatedAt": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
         "repoId": paths.normalize_repo_id(repo_id) if repo_id else None,
         "branch": branch,

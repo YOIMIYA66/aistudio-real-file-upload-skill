@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import shlex
 from pathlib import Path
 
 from . import client, config, manifest, reporters
@@ -26,10 +27,13 @@ def line_matches_lfs_extensions(line_body: str, extensions: set[str]) -> bool:
     stripped = line_body.strip()
     if not stripped or stripped.startswith("#"):
         return False
-    tokens = stripped.split()
+    try:
+        tokens = shlex.split(stripped)
+    except ValueError:
+        tokens = stripped.split()
     if len(tokens) < 2:
         return False
-    pattern = tokens[0].lower()
+    pattern = tokens[0].strip('"\'').lower()
     attrs = tokens[1:]
     if "filter=lfs" not in attrs:
         return False

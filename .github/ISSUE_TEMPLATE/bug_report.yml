@@ -1,0 +1,33 @@
+name: Bug Report
+description: Report a bug in aistudio-dataset-guard CLI or Python SDK
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "**Security reminder:** Never paste your `AISTUDIO_ACCESS_TOKEN` or real PII into a public issue."
+  - type: input
+    id: version
+    attributes:
+      label: Package Version
+      placeholder: "e.g. 1.0.0rc1 (from `aistudio-guard --version`)"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Python & OS
+      placeholder: "e.g. Python 3.11, Windows 11 / Ubuntu 22.04"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Command & Reproduction Steps
+      placeholder: "Paste the exact command (with redacted repo/token) and expected vs actual behavior."
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output / `--json` Report
+      render: json

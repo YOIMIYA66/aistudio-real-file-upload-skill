@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0
+## 1.0.0rc1
 
 First packaged release. The pre-package single script is now a full-featured PyPI CLI and Python SDK with zero extra runtime dependencies beyond `requests` and strict PEP 561 typing (`mypy --strict`).
 

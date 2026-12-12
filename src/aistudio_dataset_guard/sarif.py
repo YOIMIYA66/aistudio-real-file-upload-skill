@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import models
+from . import __version__, models
 from .exceptions import UsageError, die
 
 SARIF_SCHEMA = (
@@ -17,7 +17,7 @@ SARIF_SCHEMA = (
 def build_sarif_report(
     findings: list[models.HealthFinding],
     *,
-    tool_version: str = "0.1.0",
+    tool_version: str | None = None,
 ) -> dict[str, Any]:
     """Convert ``HealthFinding`` items into a standard SARIF 2.1.0 document."""
 
@@ -57,7 +57,7 @@ def build_sarif_report(
                 "tool": {
                     "driver": {
                         "name": "aistudio-dataset-guard",
-                        "version": tool_version,
+                        "version": tool_version or __version__,
                         "informationUri": "https://github.com/YOIMIYA66/aistudio-real-file-upload-skill",
                         "rules": list(rules_by_id.values()),
                     }
