@@ -19,11 +19,12 @@ class Report:
     artifacts: list[str] = field(default_factory=list)
     digests: list[str] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
+    data: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable mapping with stable key order."""
 
-        return {
+        payload: dict[str, Any] = {
             "tool": self.tool,
             "version": self.version,
             "status": self.status,
@@ -34,6 +35,9 @@ class Report:
             "digests": list(self.digests),
             "events": list(self.events),
         }
+        if self.data is not None:
+            payload["data"] = self.data
+        return payload
 
 
 @dataclass(frozen=True)

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -149,6 +151,12 @@ def _build_legacy_parser() -> argparse.ArgumentParser:
         help="Concurrent workers for read-only preflight and verification (default: 1 in legacy mode)",
     )
     parser.add_argument(
+        "--upload-workers",
+        type=int,
+        default=1,
+        help="Controlled concurrent upload workers (default: 1; use >1 carefully with rate limits)",
+    )
+    parser.add_argument(
         "--exclude",
         action="append",
         default=[],
@@ -281,6 +289,7 @@ def _write_remote_file(
 def _run_legacy(args: argparse.Namespace) -> None:
     branch = getattr(args, "branch", config.DEFAULT_BRANCH) or config.DEFAULT_BRANCH
     workers = max(1, getattr(args, "workers", 1) or 1)
+    upload_workers = max(1, getattr(args, "upload_workers", 1) or 1)
     skip_unchanged = bool(getattr(args, "skip_unchanged", False))
     excludes = list(getattr(args, "exclude", []) or [])
     receipt_path = getattr(args, "receipt", None)
@@ -557,38 +566,97 @@ def _run_legacy(args: argparse.Namespace) -> None:
             return
 
         total = len(active_files)
+        total_bytes = sum(upload_sizes.values())
         upload_started = time.monotonic()
         bytes_uploaded = 0
-        for index, (_local_path, repo_path) in enumerate(active_files, start=1):
-            data = snapshot_buf.read(upload_sizes[repo_path])
-            rate = formatting.format_throughput(bytes_uploaded, time.monotonic() - upload_started) if bytes_uploaded else "-"
-            reporters.progress(index, total, f"Uploading {repo_path} ({formatting.human_bytes(len(data))}, {rate})")
-            try:
-                _write_remote_file(
-                    args.repo_id,
-                    repo_path,
-                    data,
-                    token,
-                    f"upload real file {repo_path}",
-                    authorized_remote_sha=authorized_targets[repo_path],
-                    branch=branch,
+
+        if upload_workers > 1 and total > 1:
+            upload_items = [
+                (repo_path, snapshot_buf.read(upload_sizes[repo_path]))
+                for _local_path, repo_path in active_files
+            ]
+            state_lock = threading.Lock()
+            completed_count = 0
+
+            def _upload_one(item: tuple[str, bytes]) -> None:
+                nonlocal bytes_uploaded, completed_count
+                repo_path, data = item
+                try:
+                    _write_remote_file(
+                        args.repo_id,
+                        repo_path,
+                        data,
+                        token,
+                        f"upload real file {repo_path}",
+                        authorized_remote_sha=authorized_targets[repo_path],
+                        branch=branch,
+                    )
+                except Exception as exc:
+                    with state_lock:
+                        if upload_state is not None and resolved_state_path is not None:
+                            upload_state["failed"][repo_path] = str(exc)
+                            saved = receipt.save_upload_state(resolved_state_path, upload_state)
+                            reporters.line(f"STATE_SAVED\t{saved}")
+                    raise
+                with state_lock:
+                    if upload_state is not None and resolved_state_path is not None:
+                        upload_state["completed"][repo_path] = {
+                            "sha256": local_sha256_map.get(repo_path) or receipt.sha256_bytes(data),
+                            "size": len(data),
+                        }
+                        upload_state["failed"].pop(repo_path, None)
+                        receipt.save_upload_state(resolved_state_path, upload_state)
+                    bytes_uploaded += len(data)
+                    completed_count += 1
+                    elapsed = time.monotonic() - upload_started
+                    rate = formatting.format_throughput(bytes_uploaded, elapsed)
+                    eta = formatting.format_eta(bytes_uploaded, total_bytes, elapsed)
+                    reporters.progress(
+                        completed_count,
+                        total,
+                        f"Uploaded {repo_path} ({formatting.human_bytes(len(data))}, {rate}, {eta})",
+                    )
+                    reporters.line(f"UPLOADED\t{repo_path}\t{len(data)} bytes")
+
+            with ThreadPoolExecutor(max_workers=min(upload_workers, total)) as pool:
+                list(pool.map(_upload_one, upload_items))
+        else:
+            for index, (_local_path, repo_path) in enumerate(active_files, start=1):
+                data = snapshot_buf.read(upload_sizes[repo_path])
+                elapsed = time.monotonic() - upload_started
+                rate = formatting.format_throughput(bytes_uploaded, elapsed) if bytes_uploaded else "-"
+                eta = formatting.format_eta(bytes_uploaded, total_bytes, elapsed) if bytes_uploaded else "ETA --:--"
+                reporters.progress(
+                    index,
+                    total,
+                    f"Uploading {repo_path} ({formatting.human_bytes(len(data))}, {rate}, {eta})",
                 )
-            except Exception as exc:
+                try:
+                    _write_remote_file(
+                        args.repo_id,
+                        repo_path,
+                        data,
+                        token,
+                        f"upload real file {repo_path}",
+                        authorized_remote_sha=authorized_targets[repo_path],
+                        branch=branch,
+                    )
+                except Exception as exc:
+                    if upload_state is not None and resolved_state_path is not None:
+                        upload_state["failed"][repo_path] = str(exc)
+                        saved = receipt.save_upload_state(resolved_state_path, upload_state)
+                        reporters.line(f"STATE_SAVED\t{saved}")
+                    raise
                 if upload_state is not None and resolved_state_path is not None:
-                    upload_state["failed"][repo_path] = str(exc)
-                    saved = receipt.save_upload_state(resolved_state_path, upload_state)
-                    reporters.line(f"STATE_SAVED\t{saved}")
-                raise
-            if upload_state is not None and resolved_state_path is not None:
-                upload_state["completed"][repo_path] = {
-                    "sha256": local_sha256_map.get(repo_path) or receipt.sha256_bytes(data),
-                    "size": len(data),
-                }
-                upload_state["failed"].pop(repo_path, None)
-                receipt.save_upload_state(resolved_state_path, upload_state)
-            bytes_uploaded += len(data)
-            reporters.line(f"UPLOADED\t{repo_path}\t{len(data)} bytes")
-            del data
+                    upload_state["completed"][repo_path] = {
+                        "sha256": local_sha256_map.get(repo_path) or receipt.sha256_bytes(data),
+                        "size": len(data),
+                    }
+                    upload_state["failed"].pop(repo_path, None)
+                    receipt.save_upload_state(resolved_state_path, upload_state)
+                bytes_uploaded += len(data)
+                reporters.line(f"UPLOADED\t{repo_path}\t{len(data)} bytes")
+                del data
 
     failures = 0
     if args.verify:
@@ -650,6 +718,7 @@ def _emit_report(code: int, category: str | None = None, message: str | None = N
         artifacts=reporters.artifacts(),
         digests=reporters.digests(),
         events=reporters.events(),
+        data=reporters.data(),
     )
     print(json.dumps(report.as_dict(), ensure_ascii=False, sort_keys=True))
 
@@ -712,6 +781,11 @@ def _cmd_upload(rest: list[str]) -> None:
     parser.add_argument("--expected-remote-sha")
     parser.add_argument("--branch")
     parser.add_argument("--workers", type=int)
+    parser.add_argument(
+        "--upload-workers",
+        type=int,
+        help="Controlled concurrent upload workers (default: 1 or .aistudio-guard.toml)",
+    )
     parser.add_argument("--exclude", action="append", default=[])
     parser.add_argument("--receipt", help="Write a cryptographic JSON receipt after upload")
     parser.add_argument("--state-file", help="Persist per-file upload progress/failures to this JSON state file")
@@ -733,6 +807,7 @@ def _cmd_upload(rest: list[str]) -> None:
     repo_id = _resolve_repo_id(args.repo_id, proj)
     branch = args.branch or proj.branch or config.default_branch()
     workers = max(1, args.workers or proj.workers or config.DEFAULT_WORKERS)
+    upload_workers = max(1, args.upload_workers or proj.upload_workers or 1)
     skip_unchanged = args.skip_unchanged if args.skip_unchanged is not None else bool(proj.skip_unchanged)
     verify_flag = args.verify if args.verify is not None else bool(proj.verify)
     extensions = args.extensions or proj.extensions
@@ -753,6 +828,7 @@ def _cmd_upload(rest: list[str]) -> None:
         ("--extensions", extensions),
         ("--branch", branch),
         ("--workers", str(workers)),
+        ("--upload-workers", str(upload_workers) if upload_workers > 1 else None),
         ("--receipt", args.receipt),
         ("--state-file", args.state_file),
     ):
@@ -877,8 +953,17 @@ def _cmd_check(rest: list[str]) -> None:
         sarif_doc = sarif.build_sarif_report(all_sarif_findings, tool_version=__version__)
         written_sarif = sarif.write_sarif_report(Path(args.sarif), sarif_doc)
         reporters.line(f"SARIF_WRITTEN\t{written_sarif}\tresults={len(all_sarif_findings)}")
-    if findings or (args.fail_on_warning and warnings):
-        count = len(findings) + (len(warnings) if args.fail_on_warning else 0)
+    fail_on_warning = bool(args.fail_on_warning or proj.fail_on_warning)
+    reporters.set_data(
+        {
+            "files": len(files),
+            "failOnWarning": fail_on_warning,
+            "errors": [{"path": p, "message": m} for p, m in findings],
+            "warnings": [{"path": p, "message": m} for p, m in warnings],
+        }
+    )
+    if findings or (fail_on_warning and warnings):
+        count = len(findings) + (len(warnings) if fail_on_warning else 0)
         die(f"Preflight found {count} issue(s).", error=PreflightError)
     reporters.line("CHECK_OK\tno findings")
 
@@ -1470,6 +1555,7 @@ def _cmd_split(rest: list[str]) -> None:
         prefix=args.prefix,
         dry_run=args.dry_run,
     )
+    reporters.set_data(result)
     reporters.line(
         f"SPLIT_SUMMARY\tformat={result['format']}\trecords={result['totalRecords']}\t"
         f"shards={result['shardCount']}\toutput_dir={result['outputDir']}"
@@ -1509,6 +1595,7 @@ def _cmd_stats(rest: list[str]) -> None:
     excludes = list(proj.ignore) + list(args.exclude or [])
     files = _collect_files(args.path, None, excludes=excludes)
     prof = profiler.profile_dataset(files)
+    reporters.set_data(prof)
 
     reporters.line(
         f"STATS_SUMMARY\tfiles={prof['fileCount']}\tbytes={prof['totalBytes']}\t"
@@ -1577,6 +1664,7 @@ def _cmd_pull(rest: list[str]) -> None:
         overwrite=args.overwrite,
         dry_run=args.dry_run,
     )
+    reporters.set_data(result)
     reporters.line(
         f"PULL_SUMMARY\trepo={result['repoId']}\tbranch={result['branch']}\t"
         f"downloaded={len(result['downloaded'])}\tskipped={len(result['skipped'])}\t"
@@ -1614,6 +1702,7 @@ def _cmd_diff(rest: list[str]) -> None:
     proj = ignore.load_project_config()
     excludes = list(proj.ignore) + list(args.exclude or [])
     result = lifecycle.diff_snapshots(Path(args.source_a), Path(args.source_b), excludes=excludes)
+    reporters.set_data(result)
     s = result["summary"]
     reporters.line(
         f"DIFF_SUMMARY\tadded={s['added']}\tremoved={s['removed']}\t"
@@ -1665,6 +1754,15 @@ def _cmd_scan(rest: list[str]) -> None:
     files = _collect_files(args.path, None, excludes=excludes)
     result = security.scan_dataset_files(files, redact=args.redact, apply=args.apply)
     findings: list[models.HealthFinding] = result["findings"]
+    reporters.set_data(
+        {
+            "totalFindings": result["totalFindings"],
+            "countsByRule": result["countsByRule"],
+            "findings": [f.as_dict() for f in findings],
+            "redactedFiles": result["redactedFiles"],
+            "applied": result["applied"],
+        }
+    )
 
     if args.sarif:
         doc = sarif.build_sarif_report(findings, tool_version=__version__)
@@ -1711,6 +1809,7 @@ def _cmd_convert(rest: list[str]) -> None:
     res = transform.convert_dataset_file(
         Path(args.path), Path(args.output), target_format=args.to, force=args.force
     )
+    reporters.set_data(res)
     reporters.line(
         f"CONVERT_OK\t{res['output']}\tformat={res['targetFormat']}\t"
         f"records={res['records']}\tbytes={res['bytes']}"
@@ -1747,6 +1846,7 @@ def _cmd_sample(rest: list[str]) -> None:
         val_ratio=args.val_ratio,
         force=args.force,
     )
+    reporters.set_data(res)
     reporters.line(
         f"SAMPLE_OK\t{res['output']}\twritten={res['writtenRecords']}\t"
         f"total={res['totalRecords']}\tseed={res['seed']}"
@@ -1766,7 +1866,7 @@ def _cmd_audit(rest: list[str]) -> None:
     parser.add_argument("path", help="Local dataset directory or file to audit")
     parser.add_argument("--html", help="Write a self-contained HTML readiness report to this path")
     parser.add_argument("--sarif", help="Write a SARIF 2.1.0 report to this path")
-    parser.add_argument("--min-score", type=int, default=80, help="Minimum passing score (default: 80)")
+    parser.add_argument("--min-score", type=int, default=None, help="Minimum passing score (default: 80 or .aistudio-guard.toml)")
     parser.add_argument("--exclude", action="append", default=[])
     parser.add_argument("--json", action="store_true", help="Emit one JSON report on stdout")
     args = parser.parse_args(rest)
@@ -1776,7 +1876,13 @@ def _cmd_audit(rest: list[str]) -> None:
     proj = ignore.load_project_config(Path(args.path) if Path(args.path).exists() else None)
     excludes = list(proj.ignore) + list(args.exclude or [])
     files = _collect_files(args.path, None, excludes=excludes)
+    min_score = (
+        args.min_score
+        if args.min_score is not None
+        else (proj.min_audit_score if proj.min_audit_score is not None else 80)
+    )
     audit = pipeline.compute_readiness_audit(files)
+    reporters.set_data({k: v for k, v in audit.items() if k != "_finding_objects"})
     counts = audit["counts"]
     reporters.line(
         f"AUDIT_SCORE\tscore={audit['score']}/100\tgrade={audit['grade']}\t"
@@ -1793,9 +1899,9 @@ def _cmd_audit(rest: list[str]) -> None:
         out_s = sarif.write_sarif_report(Path(args.sarif), doc)
         reporters.line(f"SARIF_WRITTEN\t{out_s}\tresults={len(audit['_finding_objects'])}")
 
-    if audit["score"] < args.min_score or not audit["ready"]:
+    if audit["score"] < min_score or not audit["ready"]:
         die(
-            f"Dataset readiness audit failed: score={audit['score']}/100 (grade={audit['grade']}, min={args.min_score}).",
+            f"Dataset readiness audit failed: score={audit['score']}/100 (grade={audit['grade']}, min={min_score}).",
             error=PreflightError,
         )
     reporters.line("AUDIT_OK\tdataset is ready for release")
@@ -1840,6 +1946,7 @@ def _cmd_pipeline(rest: list[str]) -> None:
         html_output=Path(args.html) if args.html else None,
         sarif_output=Path(args.sarif) if args.sarif else None,
     )
+    reporters.set_data(res)
     if args.format == "table" and not reporters.json_mode():
         rows = [(s["step"], s["status"].upper(), f"{s['elapsedMs']} ms", s["detail"]) for s in res["steps"]]
         print(formatting.render_table(("STEP", "STATUS", "TIME", "DETAIL"), rows))
@@ -1884,6 +1991,7 @@ def _cmd_filter(rest: list[str]) -> None:
         drop_invalid=not args.strict_json,
         force=args.force,
     )
+    reporters.set_data(res)
     reporters.line(
         f"FILTER_OK\t{res['output']}\tkept={res['kept']}/{res['total']}\t"
         f"retention={res['retentionRatio'] * 100:.1f}%\tdropped_invalid={res['droppedInvalid']}\t"
@@ -1963,6 +2071,13 @@ def main(argv: list[str] | None = None) -> None:
             reporters.error(message)
             code = UsageError.exit_code
             category = UsageError.category
+        elif not raw[0].startswith("-"):
+            suggestions = difflib.get_close_matches(raw[0], SUBCOMMANDS, n=3, cutoff=0.6)
+            hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+            die(
+                f"Unknown command '{raw[0]}'.{hint} Run `aistudio-guard --help` to list commands.",
+                error=UsageError,
+            )
         else:
             parsed = _build_legacy_parser().parse_args(raw)
             if parsed.json:

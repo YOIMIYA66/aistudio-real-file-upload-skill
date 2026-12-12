@@ -25,6 +25,7 @@ _progress_enabled: bool | None = None
 _events: list[dict[str, Any]] = []
 _artifacts: list[str] = []
 _digests: list[str] = []
+_data: dict[str, Any] | None = None
 
 
 def register_secret(secret: str) -> None:
@@ -50,12 +51,13 @@ def redact(text: str) -> str:
 def set_json_mode(enabled: bool) -> None:
     """Enable or disable JSON output mode and reset recorded events."""
 
-    global _json_mode, _events, _artifacts, _digests
+    global _json_mode, _events, _artifacts, _digests, _data
     with _LOCK:
         _json_mode = enabled
         _events = []
         _artifacts = []
         _digests = []
+        _data = None
 
 
 def set_progress(enabled: bool | None) -> None:
@@ -92,6 +94,21 @@ def digests() -> list[str]:
 
     with _LOCK:
         return list(_digests)
+
+
+def set_data(payload: dict[str, Any]) -> None:
+    """Attach structured JSON payload for machine-readable --json consumers."""
+
+    global _data
+    with _LOCK:
+        _data = payload
+
+
+def data() -> dict[str, Any] | None:
+    """Return structured JSON payload if attached during this run."""
+
+    with _LOCK:
+        return _data
 
 
 def line(text: str) -> None:

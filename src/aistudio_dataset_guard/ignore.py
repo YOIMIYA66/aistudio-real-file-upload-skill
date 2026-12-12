@@ -23,6 +23,9 @@ class ProjectConfig:
     extensions: str | None = None
     verify: bool | None = None
     skip_unchanged: bool | None = None
+    fail_on_warning: bool | None = None
+    min_audit_score: int | None = None
+    upload_workers: int | None = None
     ignore: tuple[str, ...] = field(default_factory=tuple)
 
 
@@ -129,16 +132,39 @@ def _build_project_config(source: Path, section: dict[str, Any]) -> ProjectConfi
         else ()
     )
     workers = section.get("workers")
+    min_score = section.get("min_audit_score")
+    u_workers = section.get("upload_workers")
     return ProjectConfig(
         source=source,
         repo_id=str(section["repo_id"]).strip() if section.get("repo_id") else None,
         branch=str(section["branch"]).strip() if section.get("branch") else None,
-        workers=int(workers) if isinstance(workers, int) and workers > 0 else None,
+        workers=(
+            int(workers)
+            if isinstance(workers, int) and not isinstance(workers, bool) and workers > 0
+            else None
+        ),
         extensions=str(section["extensions"]).strip() if section.get("extensions") else None,
         verify=bool(section["verify"]) if isinstance(section.get("verify"), bool) else None,
         skip_unchanged=(
             bool(section["skip_unchanged"])
             if isinstance(section.get("skip_unchanged"), bool)
+            else None
+        ),
+        fail_on_warning=(
+            bool(section["fail_on_warning"])
+            if isinstance(section.get("fail_on_warning"), bool)
+            else None
+        ),
+        min_audit_score=(
+            int(min_score)
+            if isinstance(min_score, int)
+            and not isinstance(min_score, bool)
+            and 0 <= min_score <= 100
+            else None
+        ),
+        upload_workers=(
+            int(u_workers)
+            if isinstance(u_workers, int) and not isinstance(u_workers, bool) and u_workers > 0
             else None
         ),
         ignore=ignore_tuple,
@@ -257,6 +283,9 @@ def scaffold_project_files(
         f"workers = {max(1, workers)}\n"
         "verify = true\n"
         "skip_unchanged = true\n"
+        "# fail_on_warning = false\n"
+        "# min_audit_score = 80\n"
+        "# upload_workers = 1\n"
         'ignore = ["*.tmp", ".DS_Store", "__pycache__/"]\n'
     )
     config_path.write_text(config_text, encoding="utf-8")

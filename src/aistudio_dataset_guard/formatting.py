@@ -27,6 +27,17 @@ def format_throughput(num_bytes: int, elapsed_seconds: float) -> str:
     return f"{human_bytes(int(num_bytes / elapsed_seconds))}/s"
 
 
+def format_eta(bytes_done: int, total_bytes: int, elapsed_seconds: float) -> str:
+    """Format estimated remaining time as ``ETA MM:SS``."""
+
+    if bytes_done <= 0 or total_bytes <= bytes_done or elapsed_seconds <= 0:
+        return "ETA --:--"
+    rate = bytes_done / elapsed_seconds
+    remaining = int((total_bytes - bytes_done) / rate)
+    mins, secs = divmod(max(0, remaining), 60)
+    return f"ETA {mins:02d}:{secs:02d}"
+
+
 def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     """Render an aligned plain-text table with zero external dependencies."""
 
@@ -67,7 +78,7 @@ _aistudio_guard_complete() {{
         COMPREPLY=( $(compgen -W "${{commands}} --json --version --help" -- "${{cur}}") )
         return 0
     fi
-    COMPREPLY=( $(compgen -W "--repo-id --branch --workers --json --help --verify --dry-run --apply --deep --skip-unchanged --exclude --receipt --format --resume --state-file --max-lines --max-mb --dedupe-jsonl --sarif --fail-on-warning --overwrite --redact --to --val-ratio --seed --html --steps --min-chars --max-chars --require-keys --dedupe-normalized" -- "${{cur}}") )
+    COMPREPLY=( $(compgen -W "--repo-id --branch --workers --json --help --verify --dry-run --apply --deep --skip-unchanged --exclude --receipt --format --resume --state-file --max-lines --max-mb --dedupe-jsonl --sarif --fail-on-warning --overwrite --redact --to --val-ratio --seed --html --steps --min-chars --max-chars --require-keys --dedupe-normalized --upload-workers --min-score" -- "${{cur}}") )
 }}
 complete -F _aistudio_guard_complete aistudio-guard aistudio-dataset-guard
 """
